@@ -130,3 +130,4 @@ Consulte `docs/PUBLICACAO_CHECKLIST.md` antes de distribuir ao público. A polí
 - Após atualizar o código, valide no Windows com `npm ci` e `npm run build`; a conferência final de recortes e barras do sistema exige teste em aparelho Android real.
 # theology-study-android
 # theology-study-android
+# theology-study-android
