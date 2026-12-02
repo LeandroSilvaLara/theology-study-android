@@ -131,3 +131,4 @@ Consulte `docs/PUBLICACAO_CHECKLIST.md` antes de distribuir ao público. A polí
 # theology-study-android
 # theology-study-android
 # theology-study-android
+# theology-study-android
