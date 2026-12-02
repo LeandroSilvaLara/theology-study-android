@@ -1,0 +1,16 @@
+node_modules/
+dist/
+android/
+.env
+.env.local
+*.keystore
+*.jks
+src/data/ownerLibrary.private.json
+.DS_Store
+
+# Private source workbook exports and local secrets
+src/data/sourceWorkbook.json
+*.private.json
+# Android signing / generated output
+android/app/build/
+private-signing/
