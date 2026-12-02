@@ -129,3 +129,4 @@ Consulte `docs/PUBLICACAO_CHECKLIST.md` antes de distribuir ao público. A polí
 - Listas de aulas (24 por lote) e devocionais (30 por lote) carregadas progressivamente para reduzir o volume inicial de elementos na tela.
 - Após atualizar o código, valide no Windows com `npm ci` e `npm run build`; a conferência final de recortes e barras do sistema exige teste em aparelho Android real.
 # theology-study-android
+# theology-study-android
