@@ -12,8 +12,8 @@ export default defineConfig({
         name: 'Plano Teológico 2027',
         short_name: 'Plano Teológico',
         description: 'Plano anual de estudos bíblicos, teologia e pregação expositiva.',
-        theme_color: '#152c43',
-        background_color: '#f5f7fa',
+        theme_color: '#0F2034',
+        background_color: '#F8F6F0',
         display: 'standalone',
         orientation: 'portrait-primary',
         start_url: '/',
@@ -23,7 +23,8 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,json,woff2}'],
-        navigateFallback: 'index.html'
+        navigateFallback: 'index.html',
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024
       }
     })
   ],

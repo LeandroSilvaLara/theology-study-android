@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Plano Teológico 2027</string>
+    <string name="widget_study_label">Plano Teológico 2027</string>
+    <string name="widget_study_description">Próxima aula, devocional do dia e progresso semanal sem expor anotações privadas.</string>
+</resources>

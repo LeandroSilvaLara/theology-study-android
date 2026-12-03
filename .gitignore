@@ -1,16 +1,36 @@
+# Dependencies & web build artifacts
 node_modules/
 dist/
-android/
+dist-ssr/
+*.local
+
+# Environment & secrets (never commit credentials)
 .env
-.env.local
+.env.*
+!.env.example
 *.keystore
 *.jks
-src/data/ownerLibrary.private.json
-.DS_Store
+*.p12
+private-signing/
 
-# Private source workbook exports and local secrets
+# Private owner inventory / source workbooks
+src/data/ownerLibrary.private.json
 src/data/sourceWorkbook.json
 *.private.json
-# Android signing / generated output
-android/app/build/
-private-signing/
+
+# Android Gradle & IDE generated build artifacts (keep /android/ sources tracked!)
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/**/build/
+android/**/*.iml
+android/captures/
+android/.cxx/
+android/.kotlin/
+
+# OS & test runner temporary outputs
+.DS_Store
+Thumbs.db
+.playwright-cli/
+*.log

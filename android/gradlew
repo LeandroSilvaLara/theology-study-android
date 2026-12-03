@@ -1,0 +1,32 @@
+#!/bin/sh
+
+##############################################################################
+# Gradle start up script for POSIX (Gradle 8.10.2 wrapper)
+##############################################################################
+
+APP_HOME=$( cd "${APP_HOME:-./}" && pwd -P ) || exit
+
+WRAPPER_JAR="$APP_HOME/gradle/wrapper/gradle-wrapper.jar"
+if [ ! -f "$WRAPPER_JAR" ]; then
+    echo "ERRO: $WRAPPER_JAR não encontrado." >&2
+    echo "Execute 'gradle wrapper --gradle-version 8.10.2' em uma máquina com Gradle/JDK 17 ou abra a pasta android/ no Android Studio." >&2
+    exit 1
+fi
+
+if [ -n "$JAVA_HOME" ] ; then
+    JAVACMD="$JAVA_HOME/bin/java"
+else
+    JAVACMD="java"
+fi
+
+if ! command -v "$JAVACMD" >/dev/null 2>&1 ; then
+    echo "ERRO: JAVA_HOME não configurado e comando 'java' não encontrado no PATH (JDK 17 requerido)." >&2
+    exit 1
+fi
+
+DEFAULT_JVM_OPTS='"-Xmx256m" "-Xms64m"'
+exec "$JAVACMD" $DEFAULT_JVM_OPTS $GRADLE_OPTS \
+    "-Dorg.gradle.appname=gradlew" \
+    -classpath "$WRAPPER_JAR" \
+    org.gradle.wrapper.GradleWrapperMain \
+    "$@"

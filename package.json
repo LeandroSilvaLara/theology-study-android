@@ -10,7 +10,8 @@
     "cap:sync": "npm run build && cap sync android",
     "cap:open": "cap open android",
     "android:debug": "npm run cap:sync && cap open android",
-    "validate:data": "node scripts/validate-plan-data.mjs"
+    "validate:data": "node scripts/validate-plan-data.mjs",
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@capacitor/android": "^8.0.0",
@@ -19,7 +20,8 @@
     "dexie": "^4.2.1",
     "lucide-react": "^0.468.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.0.0",
