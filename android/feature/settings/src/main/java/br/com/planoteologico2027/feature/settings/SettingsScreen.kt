@@ -80,7 +80,10 @@ import br.com.planoteologico2027.core.ui.EmptyStateView
 import br.com.planoteologico2027.core.ui.ErrorStateView
 import br.com.planoteologico2027.core.ui.LoadingSkeletonList
 import br.com.planoteologico2027.core.ui.SectionHeader
+import br.com.planoteologico2027.core.ui.TheologyAccountCard
 import br.com.planoteologico2027.core.ui.TheologyDialog
+import br.com.planoteologico2027.core.ui.TheologySyncDialog
+import br.com.planoteologico2027.core.ui.TheologySyncStatus
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -292,6 +295,7 @@ fun ProfileSettingsRoute(
         onExportDiaryMarkdown = { exportDiaryMdLauncher.launch("plano-teologico-2027-diario-privado.md") },
         onSaveSupabaseConfig = viewModel::saveSupabaseConfig,
         onUpdateSyncPrivacy = viewModel::updateSyncPrivacy,
+        onSignInWithGoogle = { clientId -> viewModel.signInWithGoogle(context, clientId) },
         onSignIn = viewModel::signIn,
         onSignUp = viewModel::signUp,
         onTriggerSync = viewModel::triggerSyncAttempt,
@@ -333,6 +337,7 @@ fun ProfileSettingsScreen(
     onExportDiaryMarkdown: () -> Unit = {},
     onSaveSupabaseConfig: (String, String) -> Unit = { _, _ -> },
     onUpdateSyncPrivacy: (Boolean, Boolean) -> Unit = { _, _ -> },
+    onSignInWithGoogle: (String) -> Unit = {},
     onSignIn: (String, String) -> Unit = { _, _ -> },
     onSignUp: (String, String) -> Unit = { _, _ -> },
     onTriggerSync: () -> Unit = {},
@@ -341,6 +346,8 @@ fun ProfileSettingsScreen(
     onDeleteRemoteAccount: () -> Unit = {}
 ) {
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var showSyncDialog by remember { mutableStateOf(false) }
+    var googleWebClientId by remember { mutableStateOf("") }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) }
@@ -356,6 +363,8 @@ fun ProfileSettingsScreen(
                 var supabaseAnonKey by remember(prefs.supabaseAnonKey) { mutableStateOf(prefs.supabaseAnonKey) }
                 var authEmail by remember { mutableStateOf("") }
                 var authPassword by remember { mutableStateOf("") }
+                val isServerConfigured = prefs.supabaseUrl.startsWith("https://", ignoreCase = true) &&
+                    prefs.supabaseAnonKey.isNotBlank()
 
                 LazyColumn(
                     modifier = Modifier
@@ -582,8 +591,29 @@ fun ProfileSettingsScreen(
                     }
 
                     item {
+                        TheologyAccountCard(
+                            identity = data.accountIdentity,
+                            displayName = prefs.onboardingProfile.displayName,
+                            isServerConfigured = isServerConfigured,
+                            onConnectGoogle = { onSignInWithGoogle(googleWebClientId) },
+                            onSignOut = onSignOut
+                        )
+                    }
+
+                    item {
                         EditorialCard {
-                            SectionHeader(eyebrow = "Sincronização opcional", title = "Supabase Auth + PostgreSQL RLS")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SectionHeader(eyebrow = "Sincronização opcional", title = "Google Auth + Supabase RLS")
+                                TheologySyncStatus(
+                                    syncState = data.syncState,
+                                    pendingCount = data.pendingSyncCount,
+                                    onClick = { showSyncDialog = true }
+                                )
+                            }
                             Spacer(modifier = Modifier.height(PlanoSpacing.xs))
                             val syncStatusLabel = when (val s = data.syncState) {
                                 CloudSyncState.NotConfigured -> "Desativada (modo 100% offline). Pendentes locais: ${data.pendingSyncCount}."
@@ -599,6 +629,14 @@ fun ProfileSettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(PlanoSpacing.sm))
+                            OutlinedTextField(
+                                value = googleWebClientId,
+                                onValueChange = { googleWebClientId = it },
+                                label = { Text("Google Web Client ID (*.apps.googleusercontent.com)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
                             OutlinedTextField(
                                 value = supabaseUrl,
                                 onValueChange = { supabaseUrl = it },
@@ -745,6 +783,29 @@ fun ProfileSettingsScreen(
                 }
             }
         }
+    }
+
+    if (showSyncDialog && state is UiState.Success) {
+        val data = state.data
+        val prefs = data.preferences
+        val configured = prefs.supabaseUrl.startsWith("https://", ignoreCase = true) &&
+            prefs.supabaseAnonKey.isNotBlank()
+        TheologySyncDialog(
+            syncState = data.syncState,
+            identity = data.accountIdentity,
+            pendingCount = data.pendingSyncCount,
+            allowPrivateNotesSync = prefs.syncPrivacy.allowPrivateNotesSync,
+            allowDevotionalJournalSync = prefs.syncPrivacy.allowDevotionalJournalSync,
+            isServerConfigured = configured,
+            onConnectGoogle = {
+                showSyncDialog = false
+                onSignInWithGoogle(googleWebClientId)
+            },
+            onSyncNow = onTriggerSync,
+            onUpdatePrivacy = onUpdateSyncPrivacy,
+            onSignOut = onSignOut,
+            onDismiss = { showSyncDialog = false }
+        )
     }
 
     if (showDeleteAccountDialog) {

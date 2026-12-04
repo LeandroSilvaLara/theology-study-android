@@ -35,15 +35,23 @@ import {
 } from '../design-system/components';
 import { SemanticIconBox } from '../design-system/icons';
 import {
-  assignments,
-  books,
-  disciplines,
   formatDate,
-  lessons,
   todayISO,
   type Row,
 } from '../lib/plan';
-import type { ProgressRecord, StudySessionRecord, UserWebPreferences } from '../lib/db';
+import type {
+  AcademicPlanRecord,
+  ProgressRecord,
+  StudySessionRecord,
+  SubjectBookCrossRef,
+  SubjectRecord,
+  UserWebPreferences,
+} from '../lib/db';
+import type {
+  UnifiedAssignmentItem,
+  UnifiedBookItem,
+  UnifiedLessonItem,
+} from '../lib/planEngine';
 import {
   buildAnnualHeatmap,
   buildDisciplineBreakdown,
@@ -56,6 +64,7 @@ import {
 
 export type AppPage =
   | 'dashboard'
+  | 'plans'
   | 'analytics'
   | 'disciplines'
   | 'calendar'
@@ -95,6 +104,12 @@ function formattedLongToday(): string {
 }
 
 export function DashboardPage({
+  activePlan,
+  planSubjects,
+  planLessons,
+  planAssignments,
+  catalogBooks,
+  subjectBooks,
   prefs,
   analytics,
   records,
@@ -107,11 +122,17 @@ export function DashboardPage({
   onOpenDevotionalReader,
   onToggleDevotional,
 }: {
+  activePlan: AcademicPlanRecord;
+  planSubjects: SubjectRecord[];
+  planLessons: UnifiedLessonItem[];
+  planAssignments: UnifiedAssignmentItem[];
+  catalogBooks: UnifiedBookItem[];
+  subjectBooks: SubjectBookCrossRef[];
   prefs: UserWebPreferences;
   analytics: AnalyticsSnapshot;
   records: Record<string, ProgressRecord>;
   studySessions: StudySessionRecord[];
-  nextLesson: (Row & { id: string; date: string }) | undefined;
+  nextLesson: UnifiedLessonItem | undefined;
   todayDevotional: (Row & { id: string; date: string }) | undefined;
   onNavigate: (page: AppPage) => void;
   onOpenDiscipline: (discipline: string) => void;
@@ -123,32 +144,67 @@ export function DashboardPage({
   const today = todayISO();
   const displayName = prefs.displayName.trim() || 'estudante';
 
-  const minimalLessons = useMemo(
+  const disciplineNames = useMemo(
     () =>
-      lessons.map(l => ({
-        id: l.id,
-        date: l.date,
-        discipline: String(l['Matéria'] ?? ''),
-        type: String(l['Tipo'] ?? 'Aula'),
-        topic: String(l['Tópico'] ?? ''),
-      })),
-    [],
+      planSubjects
+        .filter(s => !s.deletedAt && s.status !== 'archived')
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map(s => s.name),
+    [planSubjects],
   );
 
-  const minimalBooks = useMemo(
-    () => books.map(b => ({ id: b.id, discipline: String(b['Matéria'] ?? ''), title: String(b['Livro'] ?? '') })),
-    [],
+  const minimalLessons = useMemo(
+    () =>
+      planLessons.map(l => ({
+        id: l.id,
+        date: l.date,
+        discipline: l.discipline,
+        type: l.type,
+        topic: l.topic,
+      })),
+    [planLessons],
   );
+
+  const minimalBooks = useMemo(() => {
+    const planSubjectById = new Map(planSubjects.map(s => [s.id, s]));
+    const bookById = new Map(catalogBooks.map(b => [b.id, b]));
+    const list: Array<{ id: string; discipline: string; title: string }> = [];
+    const seen = new Set<string>();
+
+    for (const ref of subjectBooks) {
+      if (ref.deletedAt || ref.academicPlanId !== activePlan.id) continue;
+      const subj = planSubjectById.get(ref.subjectId);
+      const book = bookById.get(ref.bookId);
+      if (!subj || !book) continue;
+      const key = `${subj.name}::${book.id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ id: book.id, discipline: subj.name, title: book.title });
+      }
+    }
+
+    if (activePlan.origin === 'official_2027') {
+      for (const b of catalogBooks) {
+        if (!b.isOfficial || b.archived) continue;
+        const key = `${b.disciplineLabel}::${b.id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          list.push({ id: b.id, discipline: b.disciplineLabel, title: b.title });
+        }
+      }
+    }
+    return list;
+  }, [activePlan.id, activePlan.origin, catalogBooks, planSubjects, subjectBooks]);
 
   const minimalAssignments = useMemo(
     () =>
-      assignments.map(a => ({
+      planAssignments.map(a => ({
         id: a.id,
         date: a.date,
-        discipline: String(a['Matéria'] ?? ''),
-        title: String(a['Entrega ou avaliação'] ?? ''),
+        discipline: a.discipline,
+        title: a.title,
       })),
-    [],
+    [planAssignments],
   );
 
   const plannedVsActual = useMemo(
@@ -164,26 +220,27 @@ export function DashboardPage({
         records,
         studySessions,
         todayIso: today,
+        planYear: activePlan.year,
       }),
-    [period, minimalLessons, records, studySessions, today],
+    [period, minimalLessons, records, studySessions, today, activePlan.year],
   );
 
   const disciplineBreakdown = useMemo(
     () =>
       buildDisciplineBreakdown({
-        disciplines,
+        disciplines: disciplineNames,
         lessons: minimalLessons,
         books: minimalBooks,
         assignments: minimalAssignments,
         records,
         studySessions,
       }),
-    [minimalLessons, minimalBooks, minimalAssignments, records, studySessions],
+    [disciplineNames, minimalLessons, minimalBooks, minimalAssignments, records, studySessions],
   );
 
   const heatmapDays = useMemo(
-    () => buildAnnualHeatmap({ year: 2027, lessons: minimalLessons, records, studySessions }),
-    [minimalLessons, records, studySessions],
+    () => buildAnnualHeatmap({ year: activePlan.year, lessons: minimalLessons, records, studySessions }),
+    [activePlan.year, minimalLessons, records, studySessions],
   );
 
   // Real sparkline ONLY when enough history exists (never fabricate curves)
@@ -194,10 +251,10 @@ export function DashboardPage({
 
   const resumeLesson =
     (prefs.lastReadType === 'lesson' && prefs.lastReadId
-      ? lessons.find(l => l.id === prefs.lastReadId)
+      ? planLessons.find(l => l.id === prefs.lastReadId)
       : undefined) ??
     nextLesson ??
-    lessons[0];
+    planLessons[0];
 
   const devCompleted = todayDevotional
     ? Boolean(records[`devotional:${todayDevotional.id}`]?.payload.completed)
@@ -212,35 +269,68 @@ export function DashboardPage({
 
   const upcomingDeliveries = useMemo(
     () =>
-      assignments
+      planAssignments
         .filter(a => records[`assignment:${a.id}`]?.payload.status !== 'Sim')
         .slice(0, 5)
         .map(a => ({
           id: a.id,
           dateLabel: formatDate(a.date),
-          title: String(a['Entrega ou avaliação'] ?? ''),
-          subtitle: `${String(a['Matéria'] ?? '')} · ${String(a['Modelo (aba Modelos)'] ?? 'Avaliação')}`,
+          title: a.title,
+          subtitle: `${a.discipline}${a.weight ? ` · ${a.weight}` : ''}`,
           tone: 'amber' as const,
           onClick: () => onNavigate('deliveries'),
         })),
-    [records, onNavigate],
+    [planAssignments, records, onNavigate],
   );
 
   return (
     <div className="th-stack-md" data-testid="bento-dashboard-v4">
-      {/* Compact Personalized Dashboard Header (Zero giant dark hero banner) */}
+      {/* Compact Personalized Dashboard Header */}
       <TheologyDashboardHeader
         greeting={contextualGreeting()}
         displayName={displayName}
         dateLabel={formattedLongToday()}
+        planLabel={activePlan.title}
         initials={displayName}
         isPreStart={analytics.isPreStart}
         daysUntilStart={analytics.daysUntilStart}
         startDateLabel={formatDate(analytics.startDateIso)}
-        continueLabel={analytics.completedLessons > 0 ? 'Continuar estudando' : 'Iniciar 1ª aula'}
-        onContinue={() => resumeLesson && onOpenLessonReader(resumeLesson.id)}
+        continueLabel={
+          planLessons.length === 0
+            ? 'Configurar disciplinas'
+            : analytics.completedLessons > 0
+              ? 'Continuar estudando'
+              : 'Iniciar 1ª aula'
+        }
+        onContinue={() =>
+          resumeLesson ? onOpenLessonReader(resumeLesson.id) : onNavigate('disciplines')
+        }
         onOpenAnalytics={() => onNavigate('analytics')}
       />
+
+      {/* Helpful empty-plan guidance when user creates a brand new custom plan */}
+      {planLessons.length === 0 && (
+        <TheologyCard highlighted compact>
+          <div className="th-between" style={{ flexWrap: 'wrap', gap: 12 }}>
+            <div>
+              <strong className="t-title-sm" style={{ display: 'block' }}>
+                {activePlan.title} ({activePlan.year}) pronto para personalização
+              </strong>
+              <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                Cadastre suas disciplinas, associe livros da biblioteca e planeje suas aulas. Todos os indicadores e gráficos serão calculados dinamicamente a partir deste plano.
+              </p>
+            </div>
+            <div className="th-row-wrap" style={{ gap: 8 }}>
+              <TheologyButton size="sm" onClick={() => onNavigate('disciplines')}>
+                Ir para Minhas disciplinas
+              </TheologyButton>
+              <TheologyOutlinedButton size="sm" onClick={() => onNavigate('plans')}>
+                Gerenciar planos
+              </TheologyOutlinedButton>
+            </div>
+          </div>
+        </TheologyCard>
+      )}
 
       {/* Overdue Warning Banner (STRICTLY shown only when real overdue items exist) */}
       {(analytics.overdueLessonsCount > 0 || analytics.overdueAssignmentsCount > 0) && (
@@ -268,10 +358,10 @@ export function DashboardPage({
       <TheologyBentoGrid>
         <TheologyBentoItem span={4}>
           <TheologyMultiRingChart
-            title="Anéis de Formação 2027"
+            title={`Anéis de Formação ${activePlan.year}`}
             subtitle="Progresso real integrado"
             centerValue={`${analytics.annualPercent}%`}
-            centerLabel="Plano"
+            centerLabel={`Plano ${activePlan.year}`}
             rings={[
               {
                 id: 'aulas',
@@ -307,7 +397,7 @@ export function DashboardPage({
                 total: analytics.totalLessons,
                 percent: readingPercent,
                 color: 'var(--ds-library)',
-                onClick: () => onNavigate('indexes'),
+                onClick: () => onNavigate('library'),
               },
             ]}
           />
@@ -328,7 +418,11 @@ export function DashboardPage({
             <TheologyMetricCard
               label="Devocionais & Bíblia"
               value={`${analytics.completedDevotionals}/${analytics.totalDevotionals}`}
-              sublabel={`${analytics.biblicalReadingPercent}% da leitura bíblica anual`}
+              sublabel={
+                analytics.totalDevotionals > 0
+                  ? `${analytics.biblicalReadingPercent}% da leitura bíblica anual`
+                  : 'Plano devocional não incluído neste ciclo'
+              }
               icon={<Heart size={18} />}
               tone="green"
               percent={analytics.devotionalPercent}
@@ -354,14 +448,14 @@ export function DashboardPage({
           </div>
         </TheologyBentoItem>
 
-        {/* ROW 2: Secondary 6-card KPI Strip completing all 14 real indicators */}
+        {/* ROW 2: Secondary 6-card KPI Strip */}
         <TheologyBentoItem span={12}>
           <div className="bento-kpi-strip" aria-label="Indicadores complementares">
             <TheologyMetricCard
               compact
               label="Aulas regulares"
               value={`${analytics.completedRegularLessons}/${analytics.totalRegularLessons}`}
-              sublabel="Cronograma regular"
+              sublabel={`Ciclo ${activePlan.year}`}
               icon={<BookOpen size={15} />}
               tone="blue"
               onClick={() => onNavigate('lessons')}
@@ -388,7 +482,7 @@ export function DashboardPage({
               compact
               label="Entregas realizadas"
               value={`${analytics.completedAssignments}/${analytics.totalAssignments}`}
-              sublabel="Avaliações oficiais"
+              sublabel={activePlan.origin === 'official_2027' ? 'Avaliações oficiais' : `Avaliações ${activePlan.year}`}
               icon={<ClipboardCheck size={15} />}
               tone="amber"
               onClick={() => onNavigate('deliveries')}
@@ -426,7 +520,7 @@ export function DashboardPage({
         <TheologyBentoItem span={5}>
           <div className="th-stack-md" style={{ height: '100%' }}>
             {/* Next Lesson Spotlight */}
-            {nextLesson && (
+            {nextLesson ? (
               <section className="th-chart-card" style={{ flex: 1 }} aria-label="Próximo encontro acadêmico">
                 <div className="th-between">
                   <div className="th-row" style={{ gap: 10 }}>
@@ -437,26 +531,39 @@ export function DashboardPage({
                       <span className="t-label-sm" style={{ color: 'var(--ds-academic)' }}>
                         PRÓXIMO ENCONTRO · {formatDate(nextLesson.date)}
                       </span>
-                      <h3 className="t-title-md">{String(nextLesson['Tópico'] ?? '')}</h3>
+                      <h3 className="t-title-md">{nextLesson.topic}</h3>
                     </div>
                   </div>
-                  <TheologyBadge tone="primary">{String(nextLesson['Tipo'] ?? 'Aula')}</TheologyBadge>
+                  <TheologyBadge tone="primary">{nextLesson.type}</TheologyBadge>
                 </div>
                 <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
-                  <strong>{String(nextLesson['Matéria'] ?? '')}</strong> · {String(nextLesson['Texto bíblico-base'] ?? '')}
+                  <strong>{nextLesson.discipline}</strong>
+                  {nextLesson.scripture ? ` · ${nextLesson.scripture}` : ''}
                 </p>
                 <div className="th-between" style={{ marginTop: 'auto' }}>
                   <span className="t-label-sm tabular-nums" style={{ color: 'var(--ds-text-muted)' }}>
-                    {String(nextLesson['Horário'] ?? '19:30–21:00')}
+                    {nextLesson.timeSlot || '19:30–21:00'}
                   </span>
                   <div className="th-row" style={{ gap: 8 }}>
                     <TheologyButton size="sm" variant="ghost" onClick={() => onNavigate('lessons')}>
-                      Ver 261 <ArrowUpRight size={13} />
+                      Ver {planLessons.length} <ArrowUpRight size={13} />
                     </TheologyButton>
                     <TheologyButton size="sm" icon={<Play size={13} />} onClick={() => onOpenLessonReader(nextLesson.id)}>
                       Abrir aula
                     </TheologyButton>
                   </div>
+                </div>
+              </section>
+            ) : (
+              <section className="th-chart-card" style={{ flex: 1 }}>
+                <h3 className="t-title-md">Nenhuma aula agendada em {activePlan.year}</h3>
+                <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Crie aulas nas suas disciplinas para vê-las aqui e no calendário acadêmico.
+                </p>
+                <div style={{ marginTop: 'auto' }}>
+                  <TheologyButton size="sm" onClick={() => onNavigate('disciplines')}>
+                    Planejar aula
+                  </TheologyButton>
                 </div>
               </section>
             )}
@@ -525,7 +632,7 @@ export function DashboardPage({
 
         {/* ROW 5: Annual GitHub Heatmap (8 cols) + Weekly Goal & Upcoming Deliveries (4 cols) */}
         <TheologyBentoItem span={8}>
-          <TheologyHeatmap days={heatmapDays} year={2027} />
+          <TheologyHeatmap days={heatmapDays} year={activePlan.year} />
         </TheologyBentoItem>
 
         <TheologyBentoItem span={4}>
@@ -538,9 +645,13 @@ export function DashboardPage({
               onOpenFocus={() => onNavigate('pomodoro')}
             />
             <TheologyActivityTimeline
-              title="Próximas entregas oficiais"
+              title={`Próximas entregas (${activePlan.year})`}
               items={upcomingDeliveries.slice(0, 3)}
-              emptyLabel="Todas as 38 entregas concluídas."
+              emptyLabel={
+                planAssignments.length === 0
+                  ? 'Nenhuma entrega cadastrada neste plano.'
+                  : `Todas as ${planAssignments.length} entregas concluídas.`
+              }
             />
           </div>
         </TheologyBentoItem>

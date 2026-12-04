@@ -1901,6 +1901,28 @@ button.th-subject-card:hover {
 }
 
 @media (max-width: 640px) {
+  .ds-topbar {
+    padding: 0 var(--ds-space-3);
+    gap: 8px;
+  }
+  .ds-topbar-left {
+    flex-shrink: 0;
+  }
+  .ds-topbar-actions {
+    flex: 1 1 auto;
+    min-width: 0;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .ds-plan-selector {
+    flex: 1 1 120px;
+    max-width: 165px;
+    min-width: 0;
+  }
+  .ds-plan-selector select {
+    width: 100%;
+    font-size: 0.76rem !important;
+  }
   .bento-grid {
     grid-template-columns: 1fr;
   }

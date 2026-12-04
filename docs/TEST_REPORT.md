@@ -1,69 +1,19 @@
-# Relatório de Testes e Verificação — Plano Teológico 2027
+# Relatório de Testes e Verificação — Plano Teológico (v4.1)
 
-## 1. Aviso Obrigatório de Transparência (`BLOCKED_BY_ENVIRONMENT`)
-> **Status geral de validação Android: `BLOCKED_BY_ENVIRONMENT`.**
->
-> A compilação Android nativa e a execução de testes Gradle/JUnit/Room/Lint/Compose UI permanecem **bloqueadas neste ambiente** porque o contêiner Linux não possui **JDK 17 (`java`/`javac`)**, **Gradle** nem **Android SDK (`adb`/`sdkmanager`)**.
->
-> Os testes estruturais, verificações de integridade do JSON e o build TypeScript/Vite do web app legado **NÃO** constituem evidência de compilação, execução de testes ou aprovação do aplicativo Android nativo. Consulte `docs/REQUIREMENTS_TRACEABILITY.md` e `docs/RELEASE_READINESS.md`.
+## 1. Suítes Executadas Neste Ambiente
 
----
-
-## 2. Verificações Executadas Neste Ambiente
-
-### 2.1 Suíte Automatizada de Auditoria Estrutural e Aceitação (`scripts/verify-android-project.test.ts`)
-Executada via `npx --yes tsx --test scripts/verify-android-project.test.ts`:
-- **Integridade oficial de `planData.json`**:
-  - Comparação byte a byte entre a fonte oficial e `/android/app/src/main/assets/planData.json`.
-  - Contagens exatas confirmadas: **261 encontros** (**241** `Aula` + **20** `Revisão`), **365 devocionais**, **109 livros**, **225 unidades de índices**, **38 entregas**.
-  - Exclusão verificada das abas pessoais `Biblioteca Kindle` e `Livros físicos`.
-  - Conversão de datas Excel com origem `1899-12-30`.
-- **Integridade Gradle e DAG Modular**:
-  - Presença dos **17 módulos** declarados em `settings.gradle.kts`, cada um com `build.gradle.kts`, incluindo `ksp(libs.androidx.hilt.compiler)` em `:app`.
-  - Validação de todos os aliases `libs.*` e `libs.plugins.*` contra `gradle/libs.versions.toml`.
-  - Detecção de ciclos (DFS/ordenação topológica): **0 dependências circulares**.
-- **Análise Estática de Código Kotlin, Completude e Segurança**:
-  - Correspondência `package` ↔ diretório e balanceamento sintático de chaves em todos os arquivos `.kt`.
-  - **0 ocorrências** de `TODO`, `FIXME`, `NotImplementedError`, `UnsupportedOperationException` ou `android.util.Log` no código de produção em `/android/`.
-  - **0 ocorrências** de `android.webkit.WebView` e `fallbackToDestructiveMigration` em `/android/`.
-  - **0 chaves JWT / `service_role`** embutidas no código-fonte.
-  - `setRandomizedEncryptionRequired(true)` e zeragem de buffers (`fill(0)`) em `EncryptedSessionStore.kt`; reset de Outbox/cursor na troca de conta e validação `row.userId == expectedUserId` em `CloudSyncGateway.kt`.
-  - `android:usesCleartextTraffic="false"` e registro de `PlanoStudyWidgetReceiver` confirmados no `AndroidManifest.xml`; ausência de CORS wildcard `'*'` em `supabase/functions/delete-account/index.ts`.
-- **Alinhamento Room v2, Design System 2.0, Previews e CI**:
-  - Todas as novas colunas de `personal_notes` e `sync_queue` em `MIGRATION_1_2` conferidas 1-para-1 com `PlanoEntities.kt`; `version = 2` e `exportSchema = true`.
-  - Todos os **18 componentes `Theology*`** e tokens oficiais de cor verificados.
-  - Cobertura de `@Preview` em `PlanoScreenPreviews.kt` para todas as **13 telas principais** (Light, Dark, Sépia, Fonte Grande `1.3f`, Telefone e Tablet `1280dp`).
-  - Workflow `.github/workflows/android-ci.yml` e documentos `docs/REQUIREMENTS_TRACEABILITY.md` / `docs/RELEASE_READINESS.md` verificados.
-
-### 2.2 Verificação do Web App Legado (Separado do Android Nativo)
-- `npm run build` (`compile_applet`) e `npm run lint` (`tsc --noEmit`) executados apenas para garantir que o legado web do workspace permanece íntegro sem regressões. **Não representa build Android.**
-
----
-
-## 3. Suíte Android Implementada (Execução Bloqueada Neste Ambiente — Requer JDK 17 + Android SDK 35)
-
-| Tipo de Teste | Arquivo | Escopo Coberto | Status Neste Ambiente |
+| Suíte / Ferramenta | Comando / Método | Escopo Verificado | Status |
 |---|---|---|---|
-| Unitário JVM (Domínio/Currículo) | `android/core/common/src/test/.../CurriculumAndCalculatorsTest.kt` | Conversão Excel `1899-12-30`, parsing oficial 261/365/109/225/38, notas 0–10 e cálculos de progresso. | **`BLOCKED_BY_ENVIRONMENT`** (requer JDK 17 + Gradle) |
-| Unitário JVM (Motores EdTech) | `android/core/common/src/test/.../EdTechEnginesTest.kt` | Algoritmo SM-2 (intervalos e piso 1.3), Planejador Adaptativo preservando datas oficiais 2027, Streaks e disclaimer de projeção, `BackupPreflightValidator` (incluindo datas ISO de `studySessions` e `devotionalJournal`), exportadores CSV/Markdown/PDF (alinhado às assinaturas atuais). | **`BLOCKED_BY_ENVIRONMENT`** (requer JDK 17 + Gradle) |
-| Unitário JVM (Sincronização/Privacidade) | `android/core/database/src/test/.../CloudSyncLogicTest.kt` | Resolução determinística de conflitos por versão/timestamp, backoff exponencial limitado a 30 min, gate de consentimento explícito para notas/diário privado e detecção de troca de conta (`accountSwitchDetectionTriggersResetOnlyWhenUserChanges`). | **`BLOCKED_BY_ENVIRONMENT`** (requer JDK 17 + Gradle) |
-| Unitário JVM (ViewModels) | `android/feature/home/src/test/.../HomeViewModelTest.kt` e `android/feature/lessons/src/test/.../LessonsViewModelTest.kt` | Métricas reais na Home, round-trip de backup e filtragem dos 261 encontros por tipo e disciplina. | **`BLOCKED_BY_ENVIRONMENT`** (requer JDK 17 + Gradle) |
-| Instrumentado Room (Persistência) | `android/core/database/src/androidTest/.../PlanoDatabasePersistenceTest.kt` | Reimportação curricular preservando integralmente progresso e notas pessoais. | **`BLOCKED_BY_ENVIRONMENT`** (requer Emulador/Dispositivo) |
-| Instrumentado Room (Migração v1→v2) | `android/core/database/src/androidTest/.../PlanoDatabaseMigrationTest.kt` | Criação de banco SQLite v1 alinhado ao schema real e migração via `PlanoMigrations.MIGRATION_1_2` verificando zero perda de dados e criação das 7 tabelas EdTech. | **`BLOCKED_BY_ENVIRONMENT`** (requer Emulador/Dispositivo) |
-| Instrumentado Compose UI | `android/app/src/androidTest/.../PlanoNavigationUiTest.kt` | Fluxo opcional de Onboarding (`"Pular"`) e navegação pelas 5 abas principais (`Início`, `Estudos`, `Devocional`, `Biblioteca`, `Perfil`). | **`BLOCKED_BY_ENVIRONMENT`** (requer Emulador/Dispositivo) |
-| SQL/PostgreSQL RLS | `supabase/tests/rls_isolation_test.sql` | Isolamento estrito entre `user_a` e `user_b` em `SELECT`, `INSERT`, `UPDATE` e `DELETE` com `ROW LEVEL SECURITY` ativo. | **`BLOCKED_BY_ENVIRONMENT`** (requer instância Supabase/PostgreSQL) |
+| **Integridade Curricular Oficial** | `node scripts/validate-plan-data.mjs` | Contagens oficiais (`261` encontros, `365` devocionais, `109` obras, `225` índices, `38` entregas) e paridade Web <-> Android `planData.json`. | **VALIDADO** |
+| **Testes Unitários EdTech & Analytics** | `npx --yes tsx --test src/lib/studyEngines.test.ts` | SM-2 flashcards, Pomodoro, streaks, métricas reais sem dados fabricados, analytics multi-ano. | **VALIDADO** |
+| **Testes Unitários Multi-Ano & Biblioteca (RF02–RF07)** | `npx --yes tsx --test src/lib/planEngine.test.ts` | Duplicação de planos sem copiar progresso, shift de datas (3 estratégias), denominadores dinâmicos sem `NaN`, isolamento 2027 vs 2028, validação de livros/ISBN/XSS URLs, detecção de duplicidade, percentual honesto de leitura, Outbox backoff e resolução de conflitos. | **VALIDADO** |
+| **Auditoria Estrutural Android + DS 4.0/4.1 + RLS** | `npx --yes tsx --test scripts/verify-android-project.test.ts` | 17 módulos Android, zero `WebView`, zero `TODO`/`FIXME`/`Log`, Room v3 `MIGRATION_2_3`, Credential Manager, paridade DS 3.0/4.0/4.1 Web+Android, PostgreSQL v3 `FORCE RLS`, 9 docs obrigatórios. | **VALIDADO** |
+| **Build de Produção Web + Lint/Typecheck** | `npm run build` + `npm run lint` | Compilação TypeScript estrita + bundle Vite sem erros. | **VALIDADO** |
+| **Teste E2E em Navegador Real (Playwright)** | Headless Chromium em `http://localhost:3000` (1440x900 e 390x844) | Diálogo interativo de Sync, criação do **Plano Teológico 2028**, criação da disciplina **Psicologia Pastoral**, cadastro de 2 livros + associação M:N + plano de leitura, aula personalizada marcada como concluída, verificação da Biblioteca (`111` obras = 109 + 2), Dashboard 2028 (`1/1 = 100%`), reload com persistência IndexedDB e retorno ao Plano 2027 (`0/261` intacto). | **VALIDADO** |
 
----
+## 2. Verificações Bloqueadas pelo Ambiente (`BLOCKED_BY_ENVIRONMENT`)
 
-## 4. Comandos Obrigatórios para Validação Final Local ou via GitHub Actions CI
-O pipeline `.github/workflows/android-ci.yml` executa automaticamente as etapas abaixo em runners com JDK 17 e Android SDK 35 (incluindo emulador API 34 para testes instrumentados):
-
-```bash
-cd android
-./gradlew :app:assembleDebug
-./gradlew testDebugUnitTest
-./gradlew :app:lintDebug
-./gradlew :app:connectedDebugAndroidTest
-```
-Consulte `docs/ANDROID_BUILD_GUIDE.md` e `docs/RELEASE_READINESS.md` para pré-requisitos completos e bootstrap do `gradle-wrapper.jar`.
-
+| Verificação | Motivo | Como Executar Externamente |
+|---|---|---|
+| **Android Gradle Build & Testes Instrumentados** (`./gradlew assembleDebug testDebugUnitTest lintDebug`) | Container Linux não possui JDK 17, Android SDK nem emulador Android. | Executar localmente com Android Studio / JDK 17 ou via GitHub Actions (`.github/workflows/android-ci.yml`). |
+| **Login Google OAuth / Credential Manager + Sync Remoto Ao Vivo** | Credenciais reais do Google Cloud Console e instância Supabase não estão provisionadas neste ambiente. | Seguir `docs/GOOGLE_AUTH_SETUP.md` e executar `supabase/tests/rls_isolation_test.sql` no PostgreSQL/Supabase. |

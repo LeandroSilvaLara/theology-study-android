@@ -10,8 +10,10 @@ import {
   ChartPie,
   ClipboardCheck,
   Cloud,
+  Compass,
   Flame,
   GraduationCap,
+  Heart,
   House,
   Landmark,
   Languages,
@@ -23,6 +25,7 @@ import {
   ScrollText,
   Settings,
   ShieldCheck,
+  Sparkles,
   Target,
   Timer,
   Trophy,
@@ -73,18 +76,17 @@ export function ModuleIcon({
   return <Icon size={size} strokeWidth={strokeWidth} className={className} aria-hidden="true" />;
 }
 
-export function DisciplineIcon({
-  discipline,
+export function SubjectIconByKey({
+  iconKey,
   size = 18,
   strokeWidth = 1.85,
 }: {
-  discipline: string;
+  iconKey?: string;
   size?: number;
   strokeWidth?: number;
 }) {
-  const spec = getDisciplineVisual(discipline);
   const props = { size, strokeWidth, 'aria-hidden': true as const };
-  switch (spec.iconKey) {
+  switch (iconKey) {
     case 'book':
       return <BookOpen {...props} />;
     case 'shield':
@@ -99,9 +101,30 @@ export function DisciplineIcon({
       return <ScrollText {...props} />;
     case 'mic':
       return <Mic {...props} />;
+    case 'heart':
+      return <Heart {...props} />;
+    case 'compass':
+      return <Compass {...props} />;
+    case 'sparkles':
+      return <Sparkles {...props} />;
     default:
       return <GraduationCap {...props} />;
   }
+}
+
+export function DisciplineIcon({
+  discipline,
+  iconKey,
+  size = 18,
+  strokeWidth = 1.85,
+}: {
+  discipline: string;
+  iconKey?: string;
+  size?: number;
+  strokeWidth?: number;
+}) {
+  const spec = getDisciplineVisual(discipline);
+  return <SubjectIconByKey iconKey={iconKey ?? spec.iconKey} size={size} strokeWidth={strokeWidth} />;
 }
 
 export function SemanticIconBox({

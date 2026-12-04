@@ -202,6 +202,7 @@ export function TheologyDashboardHeader({
   greeting,
   displayName,
   dateLabel,
+  planLabel = 'Plano Teológico 2027',
   initials,
   isPreStart,
   daysUntilStart,
@@ -213,6 +214,7 @@ export function TheologyDashboardHeader({
   greeting: string;
   displayName: string;
   dateLabel: string;
+  planLabel?: string;
   initials: string;
   isPreStart: boolean;
   daysUntilStart: number;
@@ -233,7 +235,7 @@ export function TheologyDashboardHeader({
             <div className="th-dash-v4-sub">
               <span style={{ textTransform: 'capitalize' }}>{dateLabel}</span>
               <span aria-hidden="true">·</span>
-              <span>Plano Teológico 2027</span>
+              <span>{planLabel}</span>
             </div>
           </div>
         </div>
@@ -426,28 +428,31 @@ export function TheologyBookProgressCard({
   author,
   discipline,
   publisher,
-  location,
-  usage,
+  location = '',
+  usage = '',
   status,
   progressPercent,
   favorite,
   onProgressChange,
   onToggleFavorite,
   onOpenDetail,
+  onOpen,
 }: {
   title: string;
   author: string;
   discipline: string;
   publisher: string;
-  location: string;
-  usage: string;
-  status: 'Não iniciado' | 'Em andamento' | 'Concluído';
+  location?: string;
+  usage?: string;
+  status: 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado';
   progressPercent: number;
   favorite: boolean;
-  onProgressChange: (nextPercent: number, nextStatus: 'Não iniciado' | 'Em andamento' | 'Concluído') => void;
+  onProgressChange?: (nextPercent: number, nextStatus: 'Não iniciado' | 'Em andamento' | 'Concluído') => void;
   onToggleFavorite: () => void;
-  onOpenDetail: () => void;
+  onOpenDetail?: () => void;
+  onOpen?: () => void;
 }) {
+  const handleOpen = onOpenDetail ?? onOpen ?? (() => {});
   const visual = getDisciplineVisual(discipline);
   const coverGradient = `linear-gradient(135deg, #142438 0%, ${visual.color} 100%)`;
 
@@ -487,8 +492,8 @@ export function TheologyBookProgressCard({
 
         <button
           type="button"
-          onClick={onOpenDetail}
-          style={{ border: 0, background: 'transparent', padding: 0, textAlign: 'left', color: 'inherit' }}
+          onClick={handleOpen}
+          style={{ border: 0, background: 'transparent', padding: 0, textAlign: 'left', color: 'inherit', cursor: 'pointer' }}
         >
           <h3 className="th-book-cover-title">{title}</h3>
           <div className="th-book-cover-author">{author || 'Autor conforme bibliografia oficial'}</div>
@@ -528,24 +533,26 @@ export function TheologyBookProgressCard({
         </div>
 
         <div className="th-row" style={{ gap: 6, flexWrap: 'wrap' }}>
-          <select
-            className="th-select"
-            style={{ minHeight: 34, padding: '4px 8px', fontSize: '0.78rem', flex: 1 }}
-            aria-label={`Progresso de leitura de ${title}`}
-            value={progressPercent}
-            onChange={e => {
-              const pct = Number(e.target.value);
-              const nextStatus = pct >= 100 ? 'Concluído' : pct > 0 ? 'Em andamento' : 'Não iniciado';
-              onProgressChange(pct, nextStatus);
-            }}
-          >
-            <option value={0}>0% — Não iniciado</option>
-            <option value={25}>25% — Em andamento</option>
-            <option value={50}>50% — Metade lida</option>
-            <option value={75}>75% — Reta final</option>
-            <option value={100}>100% — Concluído</option>
-          </select>
-          <TheologyButton size="sm" variant="ghost" onClick={onOpenDetail}>
+          {onProgressChange && (
+            <select
+              className="th-select"
+              style={{ minHeight: 34, padding: '4px 8px', fontSize: '0.78rem', flex: 1 }}
+              aria-label={`Progresso de leitura de ${title}`}
+              value={progressPercent}
+              onChange={e => {
+                const pct = Number(e.target.value);
+                const nextStatus = pct >= 100 ? 'Concluído' : pct > 0 ? 'Em andamento' : 'Não iniciado';
+                onProgressChange(pct, nextStatus);
+              }}
+            >
+              <option value={0}>0% — Não iniciado</option>
+              <option value={25}>25% — Em andamento</option>
+              <option value={50}>50% — Metade lida</option>
+              <option value={75}>75% — Reta final</option>
+              <option value={100}>100% — Concluído</option>
+            </select>
+          )}
+          <TheologyButton size="sm" variant="ghost" onClick={handleOpen}>
             Detalhes
           </TheologyButton>
         </div>

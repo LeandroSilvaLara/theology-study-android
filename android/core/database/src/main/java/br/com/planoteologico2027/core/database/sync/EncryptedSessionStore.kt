@@ -23,7 +23,10 @@ data class CloudAuthSession(
     val email: String,
     val accessToken: String,
     val refreshToken: String,
-    val expiresAtEpochMillis: Long
+    val expiresAtEpochMillis: Long,
+    val displayName: String = "",
+    val avatarUrl: String? = null,
+    val provider: String = "email"
 )
 
 /**

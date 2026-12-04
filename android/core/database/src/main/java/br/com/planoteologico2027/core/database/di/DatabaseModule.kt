@@ -6,6 +6,7 @@ import br.com.planoteologico2027.core.common.CurriculumJsonParser
 import br.com.planoteologico2027.core.database.PlanoDatabase
 import br.com.planoteologico2027.core.database.PlanoMigrations
 import br.com.planoteologico2027.core.database.dao.CurriculumDao
+import br.com.planoteologico2027.core.database.dao.DynamicPlanDao
 import br.com.planoteologico2027.core.database.dao.EdTechDao
 import br.com.planoteologico2027.core.database.dao.UserProgressDao
 import br.com.planoteologico2027.core.database.repository.OfflineFirstPlanoRepository
@@ -38,7 +39,10 @@ object DatabaseProvidesModule {
             PlanoDatabase::class.java,
             PlanoDatabase.DATABASE_NAME
         )
-            .addMigrations(PlanoMigrations.MIGRATION_1_2)
+            .addMigrations(
+                PlanoMigrations.MIGRATION_1_2,
+                PlanoMigrations.MIGRATION_2_3
+            )
             .build()
 
     @Provides
@@ -49,6 +53,9 @@ object DatabaseProvidesModule {
 
     @Provides
     fun provideEdTechDao(db: PlanoDatabase): EdTechDao = db.edTechDao()
+
+    @Provides
+    fun provideDynamicPlanDao(db: PlanoDatabase): DynamicPlanDao = db.dynamicPlanDao()
 
     @Provides
     @Singleton

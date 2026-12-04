@@ -27,8 +27,20 @@ import {
   TheologySectionHeader,
   TheologyWeeklyGoal,
 } from '../design-system/components';
-import { assignments, books, devotionals, disciplines, lessons, todayISO } from '../lib/plan';
-import type { FlashcardRecord, ProgressRecord, StudySessionRecord } from '../lib/db';
+import { todayISO, type Row } from '../lib/plan';
+import type {
+  AcademicPlanRecord,
+  FlashcardRecord,
+  ProgressRecord,
+  StudySessionRecord,
+  SubjectBookCrossRef,
+  SubjectRecord,
+} from '../lib/db';
+import type {
+  UnifiedAssignmentItem,
+  UnifiedBookItem,
+  UnifiedLessonItem,
+} from '../lib/planEngine';
 import {
   buildAnnualHeatmap,
   buildBiblicalReadingProgress,
@@ -42,6 +54,13 @@ import {
 } from '../lib/studyEngines';
 
 export function AnalyticsPage({
+  activePlan,
+  planSubjects,
+  planLessons,
+  planAssignments,
+  planDevotionals,
+  catalogBooks,
+  subjectBooks,
   analytics,
   records,
   studySessions,
@@ -52,6 +71,13 @@ export function AnalyticsPage({
   onExportCsv,
   onExportMarkdown,
 }: {
+  activePlan: AcademicPlanRecord;
+  planSubjects: SubjectRecord[];
+  planLessons: UnifiedLessonItem[];
+  planAssignments: UnifiedAssignmentItem[];
+  planDevotionals: Array<Row & { id: string; date: string }>;
+  catalogBooks: UnifiedBookItem[];
+  subjectBooks: SubjectBookCrossRef[];
   analytics: AnalyticsSnapshot;
   records: Record<string, ProgressRecord>;
   studySessions: StudySessionRecord[];
@@ -66,50 +92,82 @@ export function AnalyticsPage({
   const [disciplineFilter, setDisciplineFilter] = useState('Todas');
   const today = todayISO();
 
-  const minimalLessons = useMemo(
+  const disciplineNames = useMemo(
     () =>
-      lessons.map(l => ({
-        id: l.id,
-        date: l.date,
-        discipline: String(l['Matéria'] ?? ''),
-        type: String(l['Tipo'] ?? 'Aula'),
-        topic: String(l['Tópico'] ?? ''),
-      })),
-    [],
+      planSubjects
+        .filter(s => !s.deletedAt && s.status !== 'archived')
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map(s => s.name),
+    [planSubjects],
   );
 
-  const minimalBooks = useMemo(
-    () => books.map(b => ({ id: b.id, discipline: String(b['Matéria'] ?? ''), title: String(b['Livro'] ?? '') })),
-    [],
+  const minimalLessons = useMemo(
+    () =>
+      planLessons.map(l => ({
+        id: l.id,
+        date: l.date,
+        discipline: l.discipline,
+        type: l.type,
+        topic: l.topic,
+      })),
+    [planLessons],
   );
+
+  const minimalBooks = useMemo(() => {
+    const subjById = new Map(planSubjects.map(s => [s.id, s]));
+    const bookById = new Map(catalogBooks.map(b => [b.id, b]));
+    const list: Array<{ id: string; discipline: string; title: string }> = [];
+    const seen = new Set<string>();
+    for (const ref of subjectBooks) {
+      if (ref.deletedAt || ref.academicPlanId !== activePlan.id) continue;
+      const subj = subjById.get(ref.subjectId);
+      const book = bookById.get(ref.bookId);
+      if (!subj || !book) continue;
+      const key = `${subj.name}::${book.id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ id: book.id, discipline: subj.name, title: book.title });
+      }
+    }
+    if (activePlan.origin === 'official_2027') {
+      for (const b of catalogBooks) {
+        if (!b.isOfficial || b.archived) continue;
+        const key = `${b.disciplineLabel}::${b.id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          list.push({ id: b.id, discipline: b.disciplineLabel, title: b.title });
+        }
+      }
+    }
+    return list;
+  }, [activePlan.id, activePlan.origin, catalogBooks, planSubjects, subjectBooks]);
 
   const minimalAssignments = useMemo(
     () =>
-      assignments.map(a => ({
+      planAssignments.map(a => ({
         id: a.id,
         date: a.date,
-        discipline: String(a['Matéria'] ?? ''),
-        title: String(a['Entrega ou avaliação'] ?? ''),
+        discipline: a.discipline,
+        title: a.title,
       })),
-    [],
+    [planAssignments],
   );
 
   const minimalDevotionals = useMemo(
     () =>
-      devotionals.map(d => ({
+      planDevotionals.map(d => ({
         id: d.id,
         date: d.date,
         bibleReading: String(d['Leitura bíblica anual (ordem canônica)'] ?? ''),
       })),
-    [],
+    [planDevotionals],
   );
 
+  const activeFilter = disciplineFilter !== 'Todas' && !disciplineNames.includes(disciplineFilter) ? 'Todas' : disciplineFilter;
+
   const filteredLessons = useMemo(
-    () =>
-      disciplineFilter === 'Todas'
-        ? minimalLessons
-        : minimalLessons.filter(l => l.discipline === disciplineFilter),
-    [minimalLessons, disciplineFilter],
+    () => (activeFilter === 'Todas' ? minimalLessons : minimalLessons.filter(l => l.discipline === activeFilter)),
+    [minimalLessons, activeFilter],
   );
 
   const periodData = useMemo(
@@ -120,9 +178,10 @@ export function AnalyticsPage({
         records,
         studySessions,
         todayIso: today,
-        disciplineFilter,
+        disciplineFilter: activeFilter,
+        planYear: activePlan.year,
       }),
-    [period, minimalLessons, records, studySessions, today, disciplineFilter],
+    [period, minimalLessons, records, studySessions, today, activeFilter, activePlan.year],
   );
 
   const plannedVsActual = useMemo(
@@ -133,14 +192,14 @@ export function AnalyticsPage({
   const disciplineBreakdown = useMemo(
     () =>
       buildDisciplineBreakdown({
-        disciplines,
+        disciplines: disciplineNames,
         lessons: minimalLessons,
         books: minimalBooks,
         assignments: minimalAssignments,
         records,
         studySessions,
       }),
-    [minimalLessons, minimalBooks, minimalAssignments, records, studySessions],
+    [disciplineNames, minimalLessons, minimalBooks, minimalAssignments, records, studySessions],
   );
 
   const distribution = useMemo(
@@ -149,8 +208,8 @@ export function AnalyticsPage({
   );
 
   const heatmap = useMemo(
-    () => buildAnnualHeatmap({ year: 2027, lessons: minimalLessons, records, studySessions }),
-    [minimalLessons, records, studySessions],
+    () => buildAnnualHeatmap({ year: activePlan.year, lessons: minimalLessons, records, studySessions }),
+    [activePlan.year, minimalLessons, records, studySessions],
   );
 
   const grades = useMemo(
@@ -174,20 +233,20 @@ export function AnalyticsPage({
   return (
     <div className="th-stack-lg" data-testid="analytics-page-v4">
       <TheologySectionHeader
-        eyebrow="CENTRAL ANALÍTICA DE APRENDIZAGEM"
+        eyebrow={`CENTRAL ANALÍTICA · ${activePlan.title.toUpperCase()}`}
         title="Minha evolução"
-        description="Acompanhamento completo de progresso anual, constância diária, distribuição de horas, leitura bíblica e desempenho em avaliações — 100% derivado dos seus registros reais."
+        description={`Acompanhamento dinâmico de progresso (${activePlan.year}), constância diária, distribuição de horas, leitura bíblica e avaliações — 100% derivado dos seus registros reais.`}
         action={
           <div className="th-row-wrap" style={{ gap: 8 }}>
             <select
               className="th-select"
               style={{ width: 'auto', minHeight: 36, fontSize: '0.82rem' }}
               aria-label="Filtrar gráficos por disciplina"
-              value={disciplineFilter}
+              value={activeFilter}
               onChange={e => setDisciplineFilter(e.target.value)}
             >
               <option value="Todas">Todas as disciplinas</option>
-              {disciplines.map(d => (
+              {disciplineNames.map(d => (
                 <option key={d} value={d}>{d}</option>
               ))}
             </select>
@@ -257,9 +316,9 @@ export function AnalyticsPage({
         {/* Chart 3: Multi-Ring Radial */}
         <TheologyBentoItem span={5}>
           <TheologyMultiRingChart
-            title="3. Anéis de Metas 2027"
+            title={`3. Anéis de Metas ${activePlan.year}`}
             centerValue={`${analytics.annualPercent}%`}
-            centerLabel="Anual"
+            centerLabel={`Ciclo ${activePlan.year}`}
             rings={[
               { id: 'a', label: 'Aulas', current: analytics.completedLessons, total: analytics.totalLessons, percent: analytics.annualPercent, color: 'var(--ds-academic)' },
               { id: 'd', label: 'Devocionais', current: analytics.completedDevotionals, total: analytics.totalDevotionals, percent: analytics.devotionalPercent, color: 'var(--ds-devotional)' },
@@ -272,7 +331,7 @@ export function AnalyticsPage({
         {/* Chart 2: Planned vs Actual Cumulative Area */}
         <TheologyBentoItem span={8}>
           <TheologyAreaChart
-            title={`2. Realizado vs. Planejado Oficial${disciplineFilter !== 'Todas' ? ` — ${disciplineFilter}` : ''}`}
+            title={`2. Realizado vs. Planejado (${activePlan.year})${activeFilter !== 'Todas' ? ` — ${activeFilter}` : ''}`}
             data={plannedVsActual}
             isPreStart={analytics.isPreStart}
           />
@@ -311,9 +370,9 @@ export function AnalyticsPage({
         {/* Chart 6: Annual Consistency Heatmap */}
         <TheologyBentoItem span={12}>
           <TheologyHeatmap
-            title="6. Mapa de Constância Anual (365 dias)"
+            title={`6. Mapa de Constância Anual (${activePlan.year})`}
             days={heatmap}
-            year={2027}
+            year={activePlan.year}
           />
         </TheologyBentoItem>
 

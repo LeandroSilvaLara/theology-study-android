@@ -285,9 +285,10 @@ test('Room v2 MIGRATION_1_2 aligns with entity columns and DatabaseModule regist
     assert.ok(migrationFile.includes(`ALTER TABLE sync_queue ADD COLUMN ${col}`), `Missing sync_queue column ${col} in MIGRATION_1_2`);
     assert.ok(entitiesFile.includes(`val ${col}:`), `Missing sync_queue field ${col} in PlanoEntities.kt`);
   }
-  assert.ok(dbFile.includes('version = 2'), 'PlanoDatabase must be at version 2');
+  assert.ok(dbFile.includes('version = 3'), 'PlanoDatabase must be at version 3');
   assert.ok(dbFile.includes('exportSchema = true'), 'PlanoDatabase must enable exportSchema = true');
-  assert.ok(dbModuleFile.includes('addMigrations(PlanoMigrations.MIGRATION_1_2)'), 'DatabaseModule must register MIGRATION_1_2');
+  assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_1_2'), 'DatabaseModule must register MIGRATION_1_2');
+  assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_2_3'), 'DatabaseModule must register MIGRATION_2_3');
 });
 
 test('Security hardening, Supabase v2 SQL + RLS tests, Glance widget, Gradle scripts, and 4 audit docs exist', () => {
@@ -477,5 +478,89 @@ test('Design System 4.0 exposes unified DS 4.0 palette, TheologyCharts, and all 
   }
   assert.equal(/\bandroid\.webkit\.WebView\b|\bWebView\(/.test(androidCharts), false, 'Android TheologyCharts.kt must use pure Compose Canvas with zero WebView');
 });
+
+test('RF01–RF07: Google Auth, interactive Cloud Sync, Room v3, PostgreSQL v3 RLS, DS 4.1 components, and 9 required docs exist', () => {
+  // 1. Android Room v3 + Google Credential Manager + DS 4.1 Compose
+  const requiredFiles = [
+    'android/core/model/src/main/java/br/com/planoteologico2027/core/model/DynamicPlanModels.kt',
+    'android/core/database/src/main/java/br/com/planoteologico2027/core/database/entity/DynamicPlanEntities.kt',
+    'android/core/database/src/main/java/br/com/planoteologico2027/core/database/dao/DynamicPlanDao.kt',
+    'android/core/database/src/main/java/br/com/planoteologico2027/core/database/repository/DynamicPlanRepository.kt',
+    'android/core/database/src/main/java/br/com/planoteologico2027/core/database/sync/GoogleCredentialAuthHelper.kt',
+    'android/core/ui/src/main/java/br/com/planoteologico2027/core/ui/TheologyComponentsV41.kt',
+    'android/feature/settings/src/main/java/br/com/planoteologico2027/feature/settings/AcademicPlansScreen.kt',
+    'src/lib/planEngine.ts',
+    'src/lib/planEngine.test.ts',
+    'src/design-system/componentsV41.tsx',
+    'src/pages/PlansPage.tsx',
+    'src/pages/DynamicLibraryPage.tsx',
+    'src/components/CustomLessonModal.tsx',
+    'supabase/migrations/202612030001_multi_year_plans_subjects_books_rls.sql',
+    'supabase/tests/rls_isolation_test.sql',
+    'docs/CLIENT_FEEDBACK_ANALYSIS.md',
+    'docs/REQUIREMENTS_TRACEABILITY.md',
+    'docs/ARCHITECTURE.md',
+    'docs/GOOGLE_AUTH_SETUP.md',
+    'docs/DATABASE_MIGRATIONS.md',
+    'docs/SYNC_ARCHITECTURE.md',
+    'docs/TEST_REPORT.md',
+    'docs/CHANGELOG.md',
+    'docs/RELEASE_READINESS.md',
+  ];
+  for (const rel of requiredFiles) {
+    assert.equal(fs.existsSync(path.resolve(rel)), true, `Missing RF01–RF07 deliverable: ${rel}`);
+  }
+
+  // 2. Verify real Google ID Token exchange on Android + PKCE Google OAuth on Web (minimal scopes only)
+  const androidGateway = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'core/database/src/main/java/br/com/planoteologico2027/core/database/sync/CloudSyncGateway.kt'),
+    'utf8'
+  );
+  assert.ok(androidGateway.includes('signInWithGoogleIdToken'), 'Android CloudSyncGateway must expose signInWithGoogleIdToken');
+  assert.ok(androidGateway.includes('grant_type=id_token'), 'Android CloudSyncGateway must exchange Google ID token via Supabase');
+
+  const webSupabase = fs.readFileSync(path.resolve('src/lib/supabase.ts'), 'utf8');
+  const webSupabaseNoComments = webSupabase.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.ok(webSupabaseNoComments.includes("provider: 'google'"), 'Web supabase.ts must use real Google OAuth provider');
+  assert.ok(webSupabaseNoComments.includes('openid email profile'), 'Web Google OAuth must request minimal scopes only');
+  assert.equal(/gmail|drive\.file|googleapis\.com\/auth\/drive/i.test(webSupabaseNoComments), false, 'Must never request Gmail or Drive scopes');
+
+  // 3. Verify all 11 Design System 4.1 components exist on BOTH Web and Android
+  const ds41Components = [
+    'TheologyGoogleSignInButton',
+    'TheologyAccountCard',
+    'TheologySyncStatus',
+    'TheologySyncDialog',
+    'TheologyAcademicPlanSelector',
+    'TheologyAcademicPlanCard',
+    'TheologySubjectForm',
+    'TheologyBookForm',
+    'TheologyBookSelector',
+    'TheologyReadingPlanner',
+    'TheologyConfirmationDialog',
+  ];
+  const webV41 = fs.readFileSync(path.resolve('src/design-system/componentsV41.tsx'), 'utf8');
+  const androidV41 = fs.readFileSync(
+    path.join(ANDROID_ROOT, 'core/ui/src/main/java/br/com/planoteologico2027/core/ui/TheologyComponentsV41.kt'),
+    'utf8'
+  );
+  for (const comp of ds41Components) {
+    assert.ok(webV41.includes(`export function ${comp}`), `Missing DS 4.1 Web component ${comp}`);
+    assert.ok(androidV41.includes(`fun ${comp}(`), `Missing DS 4.1 Android component ${comp}`);
+  }
+
+  // 4. Verify PostgreSQL v3 migration enforces FORCE ROW LEVEL SECURITY on all new tables
+  const pgV3 = fs.readFileSync(path.resolve('supabase/migrations/202612030001_multi_year_plans_subjects_books_rls.sql'), 'utf8').toLowerCase();
+  assert.ok(pgV3.includes('enable row level security'), 'PostgreSQL v3 migration must enable row level security');
+  assert.ok(pgV3.includes('force row level security'), 'PostgreSQL v3 migration must enforce FORCE ROW LEVEL SECURITY');
+  for (const table of ['academic_plans', 'subjects', 'books', 'subject_books', 'custom_lessons', 'custom_assignments']) {
+    assert.ok(pgV3.includes(`create table if not exists public.${table}`), `Missing PostgreSQL v3 table ${table}`);
+    assert.ok(
+      pgV3.includes(`'${table}'`) || pgV3.includes(`alter table public.${table} force row level security`),
+      `Missing FORCE RLS coverage for ${table}`,
+    );
+  }
+});
+
 
 

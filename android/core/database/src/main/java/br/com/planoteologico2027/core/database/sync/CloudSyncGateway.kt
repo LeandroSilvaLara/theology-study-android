@@ -21,6 +21,7 @@ import br.com.planoteologico2027.core.model.BackupPersonalNoteDto
 import br.com.planoteologico2027.core.model.BackupRescheduleDto
 import br.com.planoteologico2027.core.model.BackupStudySessionDto
 import br.com.planoteologico2027.core.model.CloudSyncState
+import br.com.planoteologico2027.core.model.GoogleIdentitySummary
 import br.com.planoteologico2027.core.model.LessonStatus
 import br.com.planoteologico2027.core.model.NoteEntityType
 import br.com.planoteologico2027.core.model.ReadingStatus
@@ -80,6 +81,8 @@ data class SyncConflictResolution(
 interface CloudSyncGateway {
     val syncState: Flow<CloudSyncState>
     suspend fun isBackendConfigured(): Boolean
+    suspend fun getCurrentAccountIdentity(): GoogleIdentitySummary?
+    suspend fun signInWithGoogleIdToken(idToken: String, rawNonce: String): Result<Unit>
     suspend fun signUp(email: String, password: String): Result<Unit>
     suspend fun signIn(email: String, password: String): Result<Unit>
     suspend fun sendPasswordRecovery(email: String): Result<Unit>
@@ -199,6 +202,54 @@ class SupabaseCloudSyncGateway @Inject constructor(
             userProgressDao.clearSyncQueue()
         }
     }
+
+    override suspend fun getCurrentAccountIdentity(): GoogleIdentitySummary? {
+        val session = sessionStore.loadSession() ?: return null
+        return GoogleIdentitySummary(
+            userId = session.userId,
+            email = session.email,
+            fullName = session.displayName,
+            avatarUrl = session.avatarUrl,
+            provider = session.provider
+        )
+    }
+
+    override suspend fun signInWithGoogleIdToken(idToken: String, rawNonce: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runSuspendCatching {
+                val (baseUrl, anonKey) = requireValidConfig()
+                require(idToken.isNotBlank()) { "ID Token do Google ausente." }
+                val payload = buildJsonObject {
+                    put("provider", "google")
+                    put("id_token", idToken)
+                    if (rawNonce.isNotBlank()) {
+                        put("nonce", rawNonce)
+                    }
+                }.toString()
+
+                val request = Request.Builder()
+                    .url("$baseUrl/auth/v1/token?grant_type=id_token")
+                    .addHeader("apikey", anonKey)
+                    .addHeader("Content-Type", "application/json")
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val msg = extractErrorMessage(body, "Falha ao autenticar com Google (${response.code}).")
+                        _syncState.value = CloudSyncState.Error(msg)
+                        throw IllegalStateException(msg)
+                    }
+                    val session = parseAuthSession(body, "")
+                        ?: throw IllegalStateException("Resposta de autenticação Google sem token de acesso válido.")
+                    handleAccountSwitchIfNeeded(session.userId)
+                    sessionStore.saveSession(session.copy(provider = "google"))
+                    val pending = userProgressDao.getEligibleSyncItems(System.currentTimeMillis()).size
+                    _syncState.value = CloudSyncState.Ready(session.email, pending)
+                }
+            }
+        }
 
     override suspend fun signUp(email: String, password: String): Result<Unit> = withContext(Dispatchers.IO) {
         runSuspendCatching {
@@ -640,12 +691,23 @@ class SupabaseCloudSyncGateway @Inject constructor(
             val userObj = root["user"]?.jsonObject
             val userId = userObj?.get("id")?.jsonPrimitive?.content ?: return null
             val email = userObj["email"]?.jsonPrimitive?.content ?: fallbackEmail
+            val metadata = userObj["user_metadata"]?.jsonObject
+            val fullName = metadata?.get("full_name")?.jsonPrimitive?.content
+                ?: metadata?.get("name")?.jsonPrimitive?.content
+                ?: ""
+            val avatarUrl = metadata?.get("avatar_url")?.jsonPrimitive?.content
+                ?: metadata?.get("picture")?.jsonPrimitive?.content
+            val appMetadata = userObj["app_metadata"]?.jsonObject
+            val provider = appMetadata?.get("provider")?.jsonPrimitive?.content ?: "email"
             CloudAuthSession(
                 userId = userId,
                 email = email,
                 accessToken = accessToken,
                 refreshToken = refreshToken,
-                expiresAtEpochMillis = System.currentTimeMillis() + (expiresIn * 1000L)
+                expiresAtEpochMillis = System.currentTimeMillis() + (expiresIn * 1000L),
+                displayName = fullName,
+                avatarUrl = avatarUrl,
+                provider = provider
             )
         }.getOrNull()
     }

@@ -22,8 +22,8 @@ import {
   X,
 } from 'lucide-react';
 import {
+  TheologyAccountCard,
   TheologyAchievementCard,
-  TheologyAvatar,
   TheologyBadge,
   TheologyButton,
   TheologyCard,
@@ -38,7 +38,6 @@ import {
   TheologyReadingToolbar,
   TheologySearchBar,
   TheologySectionHeader,
-  TheologyTabs,
   TheologyTextField,
   TheologyThemeSelector,
 } from '../design-system/components';
@@ -49,7 +48,6 @@ import {
   formatDate,
   indexes,
   lessonCount,
-  lessons,
   methodSources,
   modelSections,
   sourceInfo,
@@ -57,6 +55,7 @@ import {
   weeklyGrid,
 } from '../lib/plan';
 import type {
+  AcademicPlanRecord,
   DevotionalJournalEntry,
   FavoriteItem,
   ProgressRecord,
@@ -64,28 +63,32 @@ import type {
   TheologicalNote,
   UserWebPreferences,
 } from '../lib/db';
+import type { UnifiedLessonItem } from '../lib/planEngine';
 import type { AnalyticsSnapshot } from '../lib/studyEngines';
-import { cloudConfigured } from '../lib/supabase';
+import { cloudConfigured, type AuthenticatedGoogleUser, type CloudSyncVisualState } from '../lib/supabase';
 
 const MONTH_SHORT = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 
 export function NotesPage({
   notes,
+  availableDisciplines = disciplines,
   initialDraft,
   onSaveNote,
   onDeleteNote,
   onConvertToFlashcard,
 }: {
   notes: TheologicalNote[];
+  availableDisciplines?: string[];
   initialDraft?: { discipline: string; title: string; scripture: string } | null;
   onSaveNote: (note: Omit<TheologicalNote, 'id' | 'scope' | 'updatedAt'>, existingId?: string) => Promise<void>;
   onDeleteNote: (id: string) => Promise<void>;
   onConvertToFlashcard: (note: TheologicalNote) => Promise<void>;
 }) {
+  const disciplineOptions = availableDisciplines.length > 0 ? availableDisciplines : ['Geral'];
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
   const [title, setTitle] = useState(initialDraft?.title ?? '');
-  const [discipline, setDiscipline] = useState(initialDraft?.discipline ?? disciplines[0] ?? 'Geral');
+  const [discipline, setDiscipline] = useState(initialDraft?.discipline ?? disciplineOptions[0] ?? 'Geral');
   const [scriptureRef, setScriptureRef] = useState(initialDraft?.scripture ?? '');
   const [tagsRaw, setTagsRaw] = useState('');
   const [content, setContent] = useState('');
@@ -122,7 +125,7 @@ export function NotesPage({
               <div className="th-field">
                 <label className="th-field-label" htmlFor="note-disc">Disciplina</label>
                 <select id="note-disc" className="th-select" value={discipline} onChange={e => setDiscipline(e.target.value)}>
-                  {disciplines.map(d => <option key={d} value={d}>{d}</option>)}
+                  {disciplineOptions.map(d => <option key={d} value={d}>{d}</option>)}
                 </select>
               </div>
               <TheologyTextField label="Referência bíblica" value={scriptureRef} onChange={setScriptureRef} placeholder="Ex.: Rm 8:1-17" />
@@ -404,11 +407,15 @@ export function FavoritesPage({
 }
 
 export function ProgressPage({
+  activePlan,
+  planLessons,
   analytics,
   prefs,
   records,
   onUpdateGoal,
 }: {
+  activePlan: AcademicPlanRecord;
+  planLessons: UnifiedLessonItem[];
   analytics: AnalyticsSnapshot;
   prefs: UserWebPreferences;
   records: Record<string, ProgressRecord>;
@@ -419,7 +426,7 @@ export function ProgressPage({
 
   const monthlyData = MONTH_SHORT.map((label, i) => {
     const m = String(i + 1).padStart(2, '0');
-    const monthLessons = lessons.filter(l => l.date.slice(5, 7) === m);
+    const monthLessons = planLessons.filter(l => l.date.slice(5, 7) === m);
     const done = monthLessons.filter(l => records[`lesson:${l.id}`]?.payload.status === 'Sim').length;
     return { label, value: done, max: monthLessons.length };
   });
@@ -427,9 +434,9 @@ export function ProgressPage({
   return (
     <div className="th-stack-lg">
       <TheologySectionHeader
-        eyebrow="Analytics acadêmico real"
+        eyebrow={`ANALYTICS ACADÊMICO REAL · ${activePlan.title.toUpperCase()}`}
         title="Metas, conquistas e progresso"
-        description="Todos os indicadores refletem exclusivamente suas atividades registradas — sem projeções artificiais ou números simulados."
+        description="Todos os indicadores refletem exclusivamente suas atividades registradas neste plano — sem projeções artificiais ou números simulados."
       />
 
       <div className="ds-grid-3">
@@ -466,7 +473,7 @@ export function ProgressPage({
       </div>
 
       <TheologyCard>
-        <TheologySectionHeader eyebrow="Evolução 2027" title="Distribuição mensal de encontros" />
+        <TheologySectionHeader eyebrow={`Evolução ${activePlan.year}`} title="Distribuição mensal de encontros" />
         <TheologyChart data={monthlyData} />
       </TheologyCard>
 
@@ -523,10 +530,22 @@ export function AchievementsPage({ analytics }: { analytics: AnalyticsSnapshot }
 
 export function PreferencesPage({
   prefs,
+  authUser,
+  authLoading,
+  authError,
+  onSignInGoogle,
+  onSwitchGoogleAccount,
+  onSignOutGoogle,
   onSavePrefs,
   onOpenGallery,
 }: {
   prefs: UserWebPreferences;
+  authUser: AuthenticatedGoogleUser | null;
+  authLoading: boolean;
+  authError: string;
+  onSignInGoogle: () => void;
+  onSwitchGoogleAccount: () => void;
+  onSignOutGoogle: () => void;
   onSavePrefs: (patch: Partial<UserWebPreferences>) => Promise<void>;
   onOpenGallery?: () => void;
 }) {
@@ -535,14 +554,28 @@ export function PreferencesPage({
   return (
     <div className="th-stack-lg">
       <TheologySectionHeader
-        eyebrow="Personalização e acessibilidade"
+        eyebrow="Personalização, conta e acessibilidade"
         title="Preferências do estudante"
-        description="Ajuste nome de exibição, tema visual (Light, Dark, System e Sépia) e conforto tipográfico para leitura prolongada."
+        description="Conecte sua conta Google real para sincronizar entre dispositivos, ajuste seu nome de exibição independente e personalize tema e leitura."
+      />
+
+      <TheologyAccountCard
+        user={authUser}
+        displayName={prefs.displayName}
+        cloudConfigured={cloudConfigured}
+        authLoading={authLoading}
+        authError={authError}
+        onSignInGoogle={onSignInGoogle}
+        onSwitchAccount={onSwitchGoogleAccount}
+        onSignOut={onSignOutGoogle}
       />
 
       <div className="ds-grid-2">
         <TheologyCard>
-          <h3 className="t-headline-sm" style={{ marginBottom: 14 }}>Identificação e Onboarding</h3>
+          <h3 className="t-headline-sm" style={{ marginBottom: 14 }}>Nome de exibição no app</h3>
+          <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)', marginBottom: 12 }}>
+            Este nome é usado apenas nas saudações do painel e pode ser diferente do nome da sua conta Google.
+          </p>
           <div className="th-stack-sm">
             <TheologyTextField
               label="Como deseja ser chamado na saudação?"
@@ -551,7 +584,7 @@ export function PreferencesPage({
               placeholder="Seu nome"
             />
             <TheologyButton size="sm" onClick={() => void onSavePrefs({ displayName: name.trim(), onboardingCompleted: true })}>
-              Salvar identificação
+              Salvar nome de exibição
             </TheologyButton>
           </div>
         </TheologyCard>
@@ -579,7 +612,7 @@ export function PreferencesPage({
         <TheologyCard compact>
           <div className="th-between" style={{ flexWrap: 'wrap' }}>
             <div>
-              <strong className="t-title-sm">Design System 4.0 — Galeria de Componentes (Somente Desenvolvimento)</strong>
+              <strong className="t-title-sm">Design System 4.1 — Galeria de Componentes (Somente Desenvolvimento)</strong>
               <p className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
                 Disponível apenas em modo dev local; automaticamente oculta em builds de produção.
               </p>
@@ -735,36 +768,30 @@ export function BackupPage({
 }
 
 export function SyncSettingsPage({
-  user,
+  authUser,
   syncState,
   syncMessage,
+  pendingOutboxCount,
   busy,
   prefs,
-  authEmail,
-  setAuthEmail,
-  authPassword,
-  setAuthPassword,
-  authMode,
-  setAuthMode,
-  authSubmit,
-  logout,
+  onSignInGoogle,
+  onSwitchGoogleAccount,
+  onSignOutGoogle,
+  onOpenSyncDialog,
   performSync,
   deleteAccount,
   onSavePrefs,
 }: {
-  user: { id: string; email?: string } | null;
-  syncState: 'local' | 'ready' | 'syncing' | 'synced' | 'error';
+  authUser: AuthenticatedGoogleUser | null;
+  syncState: CloudSyncVisualState;
   syncMessage: string;
+  pendingOutboxCount: number;
   busy: boolean;
   prefs: UserWebPreferences;
-  authEmail: string;
-  setAuthEmail: (v: string) => void;
-  authPassword: string;
-  setAuthPassword: (v: string) => void;
-  authMode: 'login' | 'signup';
-  setAuthMode: (m: 'login' | 'signup') => void;
-  authSubmit: (e: FormEvent) => Promise<void>;
-  logout: () => Promise<void>;
+  onSignInGoogle: () => void;
+  onSwitchGoogleAccount: () => void;
+  onSignOutGoogle: () => void;
+  onOpenSyncDialog: () => void;
   performSync: () => Promise<void>;
   deleteAccount: () => Promise<void>;
   onSavePrefs: (patch: Partial<UserWebPreferences>) => Promise<void>;
@@ -772,69 +799,72 @@ export function SyncSettingsPage({
   return (
     <div className="th-stack-lg">
       <TheologySectionHeader
-        eyebrow="Offline-first · Nuvem opcional"
-        title="Dados, autenticação e sincronização"
-        description="O Plano Teológico 2027 funciona 100% offline. Conecte sua conta Supabase apenas se desejar sincronizar entre dispositivos."
+        eyebrow="OFFLINE-FIRST · GOOGLE AUTH + SUPABASE CLOUD"
+        title="Dados, conta Google e sincronização"
+        description="O aplicativo funciona 100% offline. Conecte sua conta Google via Supabase Auth para sincronizar planos acadêmicos, disciplinas, biblioteca pessoal e progresso entre dispositivos."
+        action={
+          <TheologyButton size="sm" icon={<Cloud size={15} />} onClick={onOpenSyncDialog}>
+            Abrir painel de sincronização
+          </TheologyButton>
+        }
+      />
+
+      <TheologyAccountCard
+        user={authUser}
+        displayName={prefs.displayName}
+        cloudConfigured={cloudConfigured}
+        authLoading={busy}
+        authError={syncState === 'error' ? syncMessage : ''}
+        onSignInGoogle={onSignInGoogle}
+        onSwitchAccount={onSwitchGoogleAccount}
+        onSignOut={onSignOutGoogle}
       />
 
       <div className="ds-grid-2" style={{ alignItems: 'start' }}>
         <TheologyCard>
           <div className="th-between" style={{ marginBottom: 14 }}>
             <div className="th-row">
-              {cloudConfigured ? <Cloud size={19} style={{ color: 'var(--ds-success)' }} /> : <CloudOff size={19} style={{ color: 'var(--ds-warning-text)' }} />}
-              <h3 className="t-headline-sm">Conta e nuvem</h3>
+              {cloudConfigured ? (
+                <Cloud size={19} style={{ color: 'var(--ds-success)' }} />
+              ) : (
+                <CloudOff size={19} style={{ color: 'var(--ds-warning-text)' }} />
+              )}
+              <h3 className="t-headline-sm">Fila Outbox e Nuvem</h3>
             </div>
-            <TheologyBadge tone={cloudConfigured ? 'success' : 'warning'}>
-              {cloudConfigured ? 'Configurado' : 'Modo offline'}
+            <TheologyBadge tone={authUser ? 'success' : cloudConfigured ? 'neutral' : 'warning'}>
+              {authUser ? 'Conectado' : cloudConfigured ? 'Modo local' : 'Servidor pendente'}
             </TheologyBadge>
           </div>
 
-          {!cloudConfigured ? (
-            <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
-              Para habilitar autenticação e nuvem na versão web, configure <code>VITE_SUPABASE_URL</code> e <code>VITE_SUPABASE_ANON_KEY</code> no arquivo <code>.env</code>. Todos os recursos offline continuam operando normalmente.
-            </p>
-          ) : user ? (
-            <div className="th-stack-sm">
-              <div className="th-row">
-                <TheologyAvatar initials={user.email ?? 'U'} />
-                <div>
-                  <strong className="t-title-sm" style={{ display: 'block' }}>{user.email}</strong>
-                  <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>Sessão conectada</span>
-                </div>
-              </div>
-              <TheologyButton fullWidth loading={busy} icon={<RefreshCw size={15} />} onClick={() => void performSync()}>
-                Sincronizar agora
-              </TheologyButton>
-              <TheologyOutlinedButton fullWidth icon={<LogOut size={15} />} onClick={() => void logout()}>
-                Encerrar sessão
-              </TheologyOutlinedButton>
-              <TheologyButton fullWidth variant="danger" disabled={busy} icon={<X size={15} />} onClick={() => void deleteAccount()}>
-                Excluir conta e dados sincronizados
-              </TheologyButton>
+          <div className="th-stack-sm">
+            <div className="th-between">
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Alterações pendentes na fila Outbox</span>
+              <strong className="t-title-sm tabular-nums">{pendingOutboxCount}</strong>
             </div>
-          ) : (
-            <form className="th-stack-sm" onSubmit={authSubmit}>
-              <TheologyTabs
-                active={authMode}
-                onChange={setAuthMode}
-                tabs={[
-                  { id: 'login', label: 'Entrar' },
-                  { id: 'signup', label: 'Criar conta' },
-                ]}
-              />
-              <TheologyTextField label="E-mail" type="email" required value={authEmail} onChange={setAuthEmail} placeholder="seu@email.com" />
-              <TheologyTextField label="Senha" type="password" required minLength={8} value={authPassword} onChange={setAuthPassword} placeholder="Mínimo 8 caracteres" />
-              <TheologyButton type="submit" fullWidth loading={busy} icon={<LogIn size={15} />}>
-                {authMode === 'login' ? 'Entrar e sincronizar' : 'Criar conta'}
-              </TheologyButton>
-            </form>
-          )}
+            <div className="th-between">
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Última sincronização</span>
+              <strong className="t-body-sm tabular-nums">
+                {prefs.lastSyncedAt ? new Date(prefs.lastSyncedAt).toLocaleString('pt-BR') : 'Nunca sincronizado'}
+              </strong>
+            </div>
 
-          {syncMessage && (
-            <p className="t-body-sm" style={{ marginTop: 12, color: syncState === 'error' ? 'var(--ds-error)' : 'var(--ds-success)' }}>
-              {syncMessage}
-            </p>
-          )}
+            {authUser && (
+              <>
+                <TheologyButton fullWidth loading={busy} icon={<RefreshCw size={15} />} onClick={() => void performSync()}>
+                  Sincronizar agora
+                </TheologyButton>
+                <TheologyButton fullWidth variant="danger" disabled={busy} icon={<X size={15} />} onClick={() => void deleteAccount()}>
+                  Excluir conta e dados sincronizados
+                </TheologyButton>
+              </>
+            )}
+
+            {syncMessage && (
+              <p className="t-body-sm" style={{ marginTop: 4, color: syncState === 'error' ? 'var(--ds-error)' : 'var(--ds-success)' }}>
+                {syncMessage}
+              </p>
+            )}
+          </div>
         </TheologyCard>
 
         <TheologyCard>
@@ -843,6 +873,14 @@ export function SyncSettingsPage({
             <h3 className="t-headline-sm">Privacidade e transparência</h3>
           </div>
           <div className="th-stack-sm">
+            <label className="th-between" style={{ cursor: 'pointer' }}>
+              <span className="t-body-sm">Sincronização automática ao recuperar conexão</span>
+              <input
+                type="checkbox"
+                checked={prefs.autoSync}
+                onChange={e => void onSavePrefs({ autoSync: e.target.checked })}
+              />
+            </label>
             <label className="th-between" style={{ cursor: 'pointer' }}>
               <span className="t-body-sm">Permitir sincronização do Caderno Teológico (opt-in)</span>
               <input
@@ -861,8 +899,8 @@ export function SyncSettingsPage({
             </label>
             <TheologyDivider />
             <div className="ds-grid-2">
-              <div><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Fonte oficial</span><strong className="t-body-sm" style={{ display: 'block' }}>{sourceInfo.file}</strong></div>
-              <div><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Integridade</span><strong className="t-body-sm tabular-nums" style={{ display: 'block' }}>{lessonCount} aulas · {devotionals.length} devocionais · {books.length} livros · {indexes.length} índices</strong></div>
+              <div><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Fonte oficial 2027</span><strong className="t-body-sm" style={{ display: 'block' }}>{sourceInfo.file}</strong></div>
+              <div><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Integridade oficial</span><strong className="t-body-sm tabular-nums" style={{ display: 'block' }}>{lessonCount} aulas · {devotionals.length} devocionais · {books.length} livros · {indexes.length} índices</strong></div>
             </div>
             <div className="th-row-wrap" style={{ marginTop: 8 }}>
               <a href="/politica-de-privacidade.html" target="_blank" rel="noreferrer" className="t-body-sm" style={{ color: 'var(--ds-ocean)' }}>
@@ -879,4 +917,4 @@ export function SyncSettingsPage({
   );
 }
 
-export { CheckCircle2, TheologyProgressIndicator };
+export { CheckCircle2, LogIn, LogOut, TheologyProgressIndicator, type FormEvent };

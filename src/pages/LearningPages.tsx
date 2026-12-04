@@ -50,6 +50,7 @@ import {
   type Row,
 } from '../lib/plan';
 import type {
+  AcademicPlanRecord,
   EntityType,
   FavoriteItem,
   FlashcardRecord,
@@ -58,6 +59,7 @@ import type {
   QuizAttemptRecord,
   StudySessionRecord,
 } from '../lib/db';
+import type { UnifiedAssignmentItem } from '../lib/planEngine';
 import { buildOfficialCurriculumQuiz, calculateSm2Review, type Sm2Quality } from '../lib/studyEngines';
 
 export function LibraryPage({
@@ -561,36 +563,54 @@ export function IndexesPage() {
 }
 
 export function DeliveriesPage({
+  activePlan,
+  planAssignments,
   records,
   update,
+  onOpenNewAssignmentModal,
 }: {
+  activePlan: AcademicPlanRecord;
+  planAssignments: UnifiedAssignmentItem[];
   records: Record<string, ProgressRecord>;
   update: (type: EntityType, id: string, payload: ProgressPayload) => Promise<void>;
+  onOpenNewAssignmentModal?: () => void;
 }) {
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<'assignments' | 'models'>('assignments');
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return assignments.filter(a =>
-      !q || [a['Matéria'], a['Entrega ou avaliação'], a['Critério']].join(' ').toLowerCase().includes(q),
+    return planAssignments.filter(a =>
+      !q || [a.discipline, a.title, a.description, a.weight].join(' ').toLowerCase().includes(q),
     );
-  }, [search]);
+  }, [planAssignments, search]);
 
-  const doneCount = assignments.filter(a => records[`assignment:${a.id}`]?.payload.status === 'Sim').length;
+  const doneCount = planAssignments.filter(a => records[`assignment:${a.id}`]?.payload.status === 'Sim').length;
+  const pct = planAssignments.length > 0 ? Math.round((doneCount / planAssignments.length) * 100) : 0;
 
   return (
     <div className="th-stack-lg">
       <div className="ds-grid-split" style={{ alignItems: 'end' }}>
         <TheologySectionHeader
-          eyebrow="Produção acadêmica"
+          eyebrow={`PRODUÇÃO ACADÊMICA · ${activePlan.title.toUpperCase()}`}
           title="Entregas, avaliações e modelos"
-          description="38 entregas oficiais com rubricas, notas pessoais (0–10) e modelos de trabalho."
+          description={
+            activePlan.origin === 'official_2027'
+              ? `${planAssignments.length} entregas com rubricas, notas pessoais (0–10) e modelos de trabalho.`
+              : `${planAssignments.length} avaliação(ões) cadastrada(s) em ${activePlan.title}.`
+          }
+          action={
+            onOpenNewAssignmentModal && (
+              <TheologyButton size="sm" icon={<Plus size={15} />} onClick={onOpenNewAssignmentModal}>
+                Nova avaliação
+              </TheologyButton>
+            )
+          }
         />
         <TheologyProgressCard
           title="Entregas concluídas"
-          valueLabel={`${doneCount}/${assignments.length}`}
-          percent={Math.round((doneCount / assignments.length) * 100)}
+          valueLabel={`${doneCount}/${planAssignments.length}`}
+          percent={pct}
           tone="success"
         />
       </div>
@@ -599,7 +619,7 @@ export function DeliveriesPage({
         active={tab}
         onChange={setTab}
         tabs={[
-          { id: 'assignments', label: 'Entregas e notas', count: assignments.length },
+          { id: 'assignments', label: 'Entregas e notas', count: planAssignments.length },
           { id: 'models', label: 'Modelos e rubricas', count: modelSections.length },
         ]}
       />
@@ -612,29 +632,48 @@ export function DeliveriesPage({
               {filtered.length} entrega(s)
             </span>
           </div>
-          <div className="th-stack-sm">
-            {filtered.map(a => {
-              const r = records[`assignment:${a.id}`];
-              return (
-                <TheologyAssignmentCard
-                  key={a.id}
-                  dateLabel={formatDate(a.date)}
-                  discipline={String(a['Matéria'] ?? '')}
-                  title={String(a['Entrega ou avaliação'] ?? '')}
-                  criteria={String(a['Critério'] ?? '')}
-                  model={String(a['Modelo (aba Modelos)'] ?? '—')}
-                  status={r?.payload.status ?? 'Não'}
-                  grade={r?.payload.grade ?? null}
-                  onStatusChange={status => void update('assignment', a.id, { status })}
-                  onGradeChange={grade => {
-                    if (grade === null || (grade >= 0 && grade <= 10)) {
-                      void update('assignment', a.id, { grade });
-                    }
-                  }}
-                />
-              );
-            })}
-          </div>
+          {filtered.length === 0 ? (
+            <TheologyEmptyState
+              title={planAssignments.length === 0 ? `Nenhuma avaliação cadastrada em ${activePlan.year}` : 'Nenhuma avaliação encontrada'}
+              description={
+                planAssignments.length === 0
+                  ? 'Crie avaliações personalizadas vinculadas às disciplinas deste plano.'
+                  : 'Limpe o campo de busca para visualizar todas as avaliações.'
+              }
+              actionLabel={planAssignments.length === 0 && onOpenNewAssignmentModal ? 'Nova avaliação' : 'Limpar busca'}
+              onAction={() => {
+                if (planAssignments.length === 0 && onOpenNewAssignmentModal) {
+                  onOpenNewAssignmentModal();
+                } else {
+                  setSearch('');
+                }
+              }}
+            />
+          ) : (
+            <div className="th-stack-sm">
+              {filtered.map(a => {
+                const r = records[`assignment:${a.id}`];
+                return (
+                  <TheologyAssignmentCard
+                    key={a.id}
+                    dateLabel={formatDate(a.date)}
+                    discipline={a.discipline}
+                    title={a.title}
+                    criteria={a.description || 'Avaliação acadêmica'}
+                    model={a.weight || '—'}
+                    status={r?.payload.status ?? 'Não'}
+                    grade={r?.payload.grade ?? null}
+                    onStatusChange={status => void update('assignment', a.id, { status })}
+                    onGradeChange={grade => {
+                      if (grade === null || (grade >= 0 && grade <= 10)) {
+                        void update('assignment', a.id, { grade });
+                      }
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
         </>
       ) : (
         <div className="ds-grid-2">
@@ -663,18 +702,21 @@ export function DeliveriesPage({
 
 export function FlashcardsPage({
   flashcards,
+  availableDisciplines = disciplines,
   onCreate,
   onReview,
   onDelete,
 }: {
   flashcards: FlashcardRecord[];
+  availableDisciplines?: string[];
   onCreate: (front: string, back: string, discipline: string) => Promise<void>;
   onReview: (card: FlashcardRecord, quality: Sm2Quality) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }) {
+  const discList = availableDisciplines.length > 0 ? availableDisciplines : ['Geral'];
   const [front, setFront] = useState('');
   const [back, setBack] = useState('');
-  const [discipline, setDiscipline] = useState(disciplines[0] ?? 'Geral');
+  const [discipline, setDiscipline] = useState(discList[0] ?? 'Geral');
   const [showAnswer, setShowAnswer] = useState(false);
 
   const today = todayISO();
@@ -775,7 +817,7 @@ export function FlashcardsPage({
             <div className="th-field">
               <label className="th-field-label" htmlFor="fc-disc">Disciplina</label>
               <select id="fc-disc" className="th-select" value={discipline} onChange={e => setDiscipline(e.target.value)}>
-                {disciplines.map(d => <option key={d} value={d}>{d}</option>)}
+                {discList.map(d => <option key={d} value={d}>{d}</option>)}
               </select>
             </div>
             <TheologyTextField
@@ -995,17 +1037,20 @@ export function QuizzesPage({
 
 export function PomodoroPage({
   sessions,
+  availableDisciplines = disciplines,
   initialDiscipline,
   onLogSession,
 }: {
   sessions: StudySessionRecord[];
+  availableDisciplines?: string[];
   initialDiscipline?: string;
   onLogSession: (minutes: number, discipline: string, mode: StudySessionRecord['mode']) => Promise<void>;
 }) {
+  const discList = availableDisciplines.length > 0 ? availableDisciplines : ['Geral'];
   const [presetMinutes, setPresetMinutes] = useState(25);
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
   const [running, setRunning] = useState(false);
-  const [discipline, setDiscipline] = useState(initialDiscipline || disciplines[0] || 'Geral');
+  const [discipline, setDiscipline] = useState(initialDiscipline || discList[0] || 'Geral');
 
   useEffect(() => {
     if (!running) return;
@@ -1058,7 +1103,7 @@ export function PomodoroPage({
                 value={discipline}
                 onChange={e => setDiscipline(e.target.value)}
               >
-                {disciplines.map(d => <option key={d} value={d}>{d}</option>)}
+                {discList.map(d => <option key={d} value={d}>{d}</option>)}
               </select>
             </div>
 

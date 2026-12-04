@@ -154,4 +154,218 @@ object PlanoMigrations {
             db.execSQL("CREATE INDEX IF NOT EXISTS index_devotional_journal_dateIso ON devotional_journal(dateIso)")
         }
     }
+
+    /**
+     * Migração não-destrutiva v2 -> v3:
+     * Cria tabelas multi-ano (`academic_plans`, `subjects`, `custom_books`, `subject_books`,
+     * `custom_lessons`, `custom_assignments`) e registra o Plano Oficial 2027 sem apagar
+     * nenhum dado curricular ou registro pessoal existente.
+     */
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS academic_plans (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    year INTEGER NOT NULL,
+                    startDateIso TEXT NOT NULL,
+                    endDateIso TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    isActive INTEGER NOT NULL,
+                    includeDevotional INTEGER NOT NULL,
+                    sourcePlanId TEXT,
+                    ownerUserId TEXT,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    deletedAtEpochMillis INTEGER
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_academic_plans_year ON academic_plans(year)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_academic_plans_isActive ON academic_plans(isActive)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_academic_plans_status ON academic_plans(status)")
+
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO academic_plans (
+                    id, title, year, startDateIso, endDateIso, description, type, status,
+                    isActive, includeDevotional, sourcePlanId, ownerUserId,
+                    createdAtEpochMillis, updatedAtEpochMillis, version, deletedAtEpochMillis
+                ) VALUES (
+                    'plan-official-2027',
+                    'Plano Teológico 2027',
+                    2027,
+                    '2027-01-01',
+                    '2027-12-31',
+                    'Currículo oficial completo com 261 encontros, 365 devocionais, 109 obras e 38 avaliações.',
+                    'official',
+                    'active',
+                    1,
+                    1,
+                    NULL,
+                    NULL,
+                    1735689600000,
+                    1735689600000,
+                    1,
+                    NULL
+                )
+                """.trimIndent()
+            )
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS subjects (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    academicPlanId TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    colorHex TEXT NOT NULL,
+                    iconKey TEXT NOT NULL,
+                    weeklyGoalHours REAL NOT NULL,
+                    sortOrder INTEGER NOT NULL,
+                    isOfficial INTEGER NOT NULL,
+                    isArchived INTEGER NOT NULL,
+                    ownerUserId TEXT,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    deletedAtEpochMillis INTEGER,
+                    FOREIGN KEY(academicPlanId) REFERENCES academic_plans(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subjects_academicPlanId ON subjects(academicPlanId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subjects_academicPlanId_sortOrder ON subjects(academicPlanId, sortOrder)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subjects_isArchived ON subjects(isArchived)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS custom_books (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    publisher TEXT NOT NULL,
+                    edition TEXT NOT NULL,
+                    publicationYear INTEGER,
+                    isbn TEXT NOT NULL,
+                    totalPages INTEGER,
+                    pagesRead INTEGER,
+                    totalChapters INTEGER,
+                    chaptersRead INTEGER,
+                    language TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    coverUrl TEXT NOT NULL,
+                    referenceUrl TEXT NOT NULL,
+                    personalNotes TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    isFavorite INTEGER NOT NULL,
+                    isArchived INTEGER NOT NULL,
+                    officialBookId TEXT,
+                    ownerUserId TEXT,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    deletedAtEpochMillis INTEGER
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_books_title ON custom_books(title)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_books_author ON custom_books(author)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_books_status ON custom_books(status)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_books_officialBookId ON custom_books(officialBookId)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS subject_books (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    academicPlanId TEXT NOT NULL,
+                    subjectId TEXT NOT NULL,
+                    bookId TEXT NOT NULL,
+                    isOfficialBook INTEGER NOT NULL,
+                    readingOrder INTEGER NOT NULL,
+                    priority TEXT NOT NULL,
+                    readingType TEXT NOT NULL,
+                    prescribedChapters TEXT NOT NULL,
+                    prescribedPages TEXT NOT NULL,
+                    dueDateIso TEXT NOT NULL,
+                    academicNotes TEXT NOT NULL,
+                    readingGoal TEXT NOT NULL,
+                    prescribedProgressPercent INTEGER NOT NULL,
+                    ownerUserId TEXT,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    deletedAtEpochMillis INTEGER,
+                    FOREIGN KEY(academicPlanId) REFERENCES academic_plans(id) ON UPDATE NO ACTION ON DELETE CASCADE,
+                    FOREIGN KEY(subjectId) REFERENCES subjects(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subject_books_academicPlanId ON subject_books(academicPlanId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subject_books_subjectId ON subject_books(subjectId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subject_books_bookId ON subject_books(bookId)")
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_subject_books_subjectId_bookId ON subject_books(subjectId, bookId)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS custom_lessons (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    academicPlanId TEXT NOT NULL,
+                    subjectId TEXT NOT NULL,
+                    subjectName TEXT NOT NULL,
+                    dateIso TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    readingReference TEXT NOT NULL,
+                    durationMinutes INTEGER NOT NULL,
+                    notes TEXT NOT NULL,
+                    isCompleted INTEGER NOT NULL,
+                    ownerUserId TEXT,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    deletedAtEpochMillis INTEGER,
+                    FOREIGN KEY(academicPlanId) REFERENCES academic_plans(id) ON UPDATE NO ACTION ON DELETE CASCADE,
+                    FOREIGN KEY(subjectId) REFERENCES subjects(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_lessons_academicPlanId ON custom_lessons(academicPlanId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_lessons_subjectId ON custom_lessons(subjectId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_lessons_dateIso ON custom_lessons(dateIso)")
+
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS custom_assignments (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    academicPlanId TEXT NOT NULL,
+                    subjectId TEXT NOT NULL,
+                    subjectName TEXT NOT NULL,
+                    dateIso TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    criteria TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    grade REAL,
+                    observations TEXT NOT NULL,
+                    ownerUserId TEXT,
+                    createdAtEpochMillis INTEGER NOT NULL,
+                    updatedAtEpochMillis INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    deletedAtEpochMillis INTEGER,
+                    FOREIGN KEY(academicPlanId) REFERENCES academic_plans(id) ON UPDATE NO ACTION ON DELETE CASCADE,
+                    FOREIGN KEY(subjectId) REFERENCES subjects(id) ON UPDATE NO ACTION ON DELETE CASCADE
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_assignments_academicPlanId ON custom_assignments(academicPlanId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_assignments_subjectId ON custom_assignments(subjectId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_assignments_dateIso ON custom_assignments(dateIso)")
+        }
+    }
 }

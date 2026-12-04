@@ -1,14 +1,17 @@
 package br.com.planoteologico2027.feature.settings
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import br.com.planoteologico2027.core.common.ExportDataFormatter
 import br.com.planoteologico2027.core.database.preferences.UserPreferencesDataStore
 import br.com.planoteologico2027.core.database.repository.PlanoRepository
 import br.com.planoteologico2027.core.database.sync.CloudSyncGateway
+import br.com.planoteologico2027.core.database.sync.GoogleCredentialAuthHelper
 import br.com.planoteologico2027.core.database.usecase.ObserveLearningAnalyticsUseCase
 import br.com.planoteologico2027.core.model.CloudSyncState
 import br.com.planoteologico2027.core.model.CurriculumMetadata
+import br.com.planoteologico2027.core.model.GoogleIdentitySummary
 import br.com.planoteologico2027.core.model.MethodSourceEntry
 import br.com.planoteologico2027.core.model.ReadmeEntry
 import br.com.planoteologico2027.core.model.ReadingTheme
@@ -34,7 +37,8 @@ data class SettingsScreenData(
     val readmeEntries: List<ReadmeEntry>,
     val methodSources: List<MethodSourceEntry>,
     val syncState: CloudSyncState,
-    val pendingSyncCount: Int
+    val pendingSyncCount: Int,
+    val accountIdentity: GoogleIdentitySummary? = null
 )
 
 @HiltViewModel
@@ -42,6 +46,7 @@ class SettingsViewModel @Inject constructor(
     private val repository: PlanoRepository,
     private val preferencesDataStore: UserPreferencesDataStore,
     private val cloudSyncGateway: CloudSyncGateway,
+    private val googleCredentialAuthHelper: GoogleCredentialAuthHelper,
     private val reminderScheduler: ReminderScheduler,
     private val observeAnalytics: ObserveLearningAnalyticsUseCase
 ) : ViewModel() {
@@ -63,7 +68,8 @@ class SettingsViewModel @Inject constructor(
                 readmeEntries = readme,
                 methodSources = methods,
                 syncState = syncState,
-                pendingSyncCount = pendingCount
+                pendingSyncCount = pendingCount,
+                accountIdentity = cloudSyncGateway.getCurrentAccountIdentity()
             )
         )
     }.catch { err ->
@@ -182,6 +188,24 @@ class SettingsViewModel @Inject constructor(
             cloudSyncGateway.signUp(email, password)
                 .onSuccess { _feedbackMessage.value = "Cadastro enviado. Verifique seu e-mail se a confirmação estiver ativa." }
                 .onFailure { err -> _feedbackMessage.value = err.message ?: "Erro ao cadastrar." }
+        }
+    }
+
+    fun signInWithGoogle(activityContext: Context, googleWebClientId: String) {
+        viewModelScope.launch {
+            googleCredentialAuthHelper.requestGoogleIdToken(activityContext, googleWebClientId)
+                .onSuccess { tokenPayload ->
+                    cloudSyncGateway.signInWithGoogleIdToken(tokenPayload.idToken, tokenPayload.rawNonce)
+                        .onSuccess {
+                            _feedbackMessage.value = "Conta Google conectada e protegida no Android Keystore."
+                        }
+                        .onFailure { err ->
+                            _feedbackMessage.value = err.message ?: "Erro ao trocar ID Token Google com Supabase."
+                        }
+                }
+                .onFailure { err ->
+                    _feedbackMessage.value = err.message ?: "Autenticação Google cancelada ou indisponível."
+                }
         }
     }
 

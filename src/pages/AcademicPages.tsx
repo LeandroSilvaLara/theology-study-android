@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
@@ -12,6 +12,7 @@ import {
   Heart,
   Lock,
   NotebookPen,
+  Plus,
   Sparkles,
   Timer,
 } from 'lucide-react';
@@ -39,15 +40,23 @@ import {
 } from '../design-system/components';
 import { SemanticIconBox } from '../design-system/icons';
 import {
-  assignments,
-  devotionals,
-  disciplines,
   formatDate,
-  lessonCount,
-  lessons,
   weeklyGrid,
+  type Row,
 } from '../lib/plan';
-import type { EntityType, FavoriteItem, ProgressPayload, ProgressRecord, StudySessionRecord } from '../lib/db';
+import type {
+  AcademicPlanRecord,
+  EntityType,
+  FavoriteItem,
+  ProgressPayload,
+  ProgressRecord,
+  StudySessionRecord,
+  SubjectRecord,
+} from '../lib/db';
+import type {
+  UnifiedAssignmentItem,
+  UnifiedLessonItem,
+} from '../lib/planEngine';
 import { addDaysIso } from '../lib/studyEngines';
 
 const MONTH_NAMES = [
@@ -56,42 +65,65 @@ const MONTH_NAMES = [
 ];
 
 export function CalendarPage({
+  activePlan,
+  planLessons,
+  planAssignments,
+  planDevotionals,
   records,
   studySessions = [],
   update,
   onOpenLessonReader,
   onOpenDevotionalReader,
 }: {
+  activePlan: AcademicPlanRecord;
+  planLessons: UnifiedLessonItem[];
+  planAssignments: UnifiedAssignmentItem[];
+  planDevotionals: Array<Row & { id: string; date: string }>;
   records: Record<string, ProgressRecord>;
   studySessions?: StudySessionRecord[];
   update?: (type: EntityType, id: string, payload: ProgressPayload) => Promise<void>;
   onOpenLessonReader: (lessonId: string) => void;
   onOpenDevotionalReader: (devId: string) => void;
 }) {
-  const [monthIdx, setMonthIdx] = useState(0); // January 2027
-  const [selectedDate, setSelectedDate] = useState('2027-01-01');
+  const [monthIdx, setMonthIdx] = useState(0);
+  const [selectedDate, setSelectedDate] = useState(`${activePlan.year}-01-01`);
   const [viewMode, setViewMode] = useState<'month' | 'week' | 'timeline'>('month');
+
+  useEffect(() => {
+    const firstLessonDate = planLessons[0]?.date;
+    const defaultDate =
+      firstLessonDate && firstLessonDate.startsWith(String(activePlan.year))
+        ? firstLessonDate
+        : `${activePlan.year}-01-01`;
+    const m = Math.max(0, Math.min(11, Number(defaultDate.slice(5, 7)) - 1 || 0));
+    setMonthIdx(m);
+    setSelectedDate(defaultDate);
+  }, [activePlan.id, activePlan.year]);
 
   const markers = useMemo(() => {
     const map: Record<string, CalendarMarker> = {};
-    lessons.forEach(l => {
+    planLessons.forEach(l => {
       const rec = records[`lesson:${l.id}`]?.payload;
       const done = rec?.status === 'Sim';
       const targetDate = rec?.rescheduledDate || l.date;
-      map[targetDate] = { ...(map[targetDate] ?? {}), hasLesson: true, isCompleted: done };
+      if (targetDate) {
+        map[targetDate] = { ...(map[targetDate] ?? {}), hasLesson: true, isCompleted: done };
+      }
     });
-    assignments.forEach(a => {
-      map[a.date] = { ...(map[a.date] ?? {}), hasAssignment: true };
+    planAssignments.forEach(a => {
+      if (a.date) {
+        map[a.date] = { ...(map[a.date] ?? {}), hasAssignment: true };
+      }
     });
     return map;
-  }, [records]);
+  }, [planLessons, planAssignments, records]);
 
-  const dayLessons = lessons.filter(l => {
+  const dayLessons = planLessons.filter(l => {
     const resched = records[`lesson:${l.id}`]?.payload.rescheduledDate;
     return resched ? resched === selectedDate : l.date === selectedDate;
   });
-  const dayDevotional = devotionals.find(d => d.date === selectedDate);
-  const dayAssignments = assignments.filter(a => a.date === selectedDate);
+  const dayDevotional = planDevotionals.find(d => d.date === selectedDate);
+  const dayAssignments = planAssignments.filter(a => a.date === selectedDate);
   const daySessions = studySessions.filter(s => s.date.slice(0, 10) === selectedDate);
 
   const weekDates = useMemo(() => {
@@ -117,18 +149,18 @@ export function CalendarPage({
       const isRescheduled = Boolean(rec?.rescheduledDate && rec.rescheduledDate !== l.date);
       list.push({
         id: l.id,
-        time: `${String(l['Horário'] ?? '19:30–21:00')} · ${String(l['Tipo'] ?? 'Aula')}`,
-        title: String(l['Tópico'] ?? ''),
-        subtitle: `${String(l['Matéria'] ?? '')}${isRescheduled ? ` · Reagendada (data oficial: ${formatDate(l.date)})` : ''}`,
+        time: `${l.timeSlot || '19:30–21:00'} · ${l.type}`,
+        title: l.topic,
+        subtitle: `${l.discipline}${isRescheduled ? ` · Reagendada (data prevista: ${formatDate(l.date)})` : ''}`,
         done: rec?.status === 'Sim',
       });
     });
     dayAssignments.forEach(a => {
       list.push({
         id: a.id,
-        time: 'Entrega oficial',
-        title: String(a['Entrega ou avaliação'] ?? ''),
-        subtitle: `${String(a['Matéria'] ?? '')} · ${String(a['Critério'] ?? '')}`,
+        time: 'Entrega prevista',
+        title: a.title,
+        subtitle: `${a.discipline}${a.description ? ` · ${a.description}` : ''}`,
         done: records[`assignment:${a.id}`]?.payload.status === 'Sim',
       });
     });
@@ -146,9 +178,9 @@ export function CalendarPage({
   return (
     <div className="th-stack-lg" data-testid="calendar-page-v4">
       <TheologySectionHeader
-        eyebrow="CALENDÁRIO INTERATIVO 2027"
-        title="Calendário e cronograma acadêmico"
-        description="Alterne entre visualização mensal, semanal e linha do tempo diária. Datas oficiais do currículo são sempre preservadas, com opção de reagendamento pessoal."
+        eyebrow={`CALENDÁRIO INTERATIVO ${activePlan.year}`}
+        title={`Calendário — ${activePlan.title}`}
+        description="Alterne entre visualização mensal, semanal e linha do tempo diária. Todas as aulas e avaliações do plano ativo aparecem sincronizadas automaticamente."
         action={
           <TheologyTabs
             active={viewMode}
@@ -176,8 +208,8 @@ export function CalendarPage({
       {viewMode === 'week' && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
           {weekDates.map(iso => {
-            const wLessons = lessons.filter(l => (records[`lesson:${l.id}`]?.payload.rescheduledDate || l.date) === iso);
-            const wAssign = assignments.filter(a => a.date === iso);
+            const wLessons = planLessons.filter(l => (records[`lesson:${l.id}`]?.payload.rescheduledDate || l.date) === iso);
+            const wAssign = planAssignments.filter(a => a.date === iso);
             const selected = iso === selectedDate;
             return (
               <button
@@ -196,17 +228,17 @@ export function CalendarPage({
                 </div>
                 <div className="th-stack-xs" style={{ marginTop: 8, gap: 4 }}>
                   {wLessons.length === 0 && wAssign.length === 0 ? (
-                    <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>Devocional / livre</span>
+                    <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>Livre</span>
                   ) : (
                     <>
                       {wLessons.map(l => (
                         <span key={l.id} className="t-body-sm" style={{ fontWeight: 600 }}>
-                          {String(l['Tópico'] ?? '')}
+                          {l.topic}
                         </span>
                       ))}
                       {wAssign.map(a => (
                         <span key={a.id} className="t-label-sm" style={{ color: 'var(--ds-assessment)' }}>
-                          Entrega: {String(a['Entrega ou avaliação'] ?? '')}
+                          Entrega: {a.title}
                         </span>
                       ))}
                     </>
@@ -222,7 +254,9 @@ export function CalendarPage({
         {viewMode !== 'timeline' && (
           <TheologyCard>
             <div className="th-between" style={{ marginBottom: 14 }}>
-              <h3 className="t-headline-sm">{MONTH_NAMES[monthIdx]} 2027</h3>
+              <h3 className="t-headline-sm">
+                {MONTH_NAMES[monthIdx]} {activePlan.year}
+              </h3>
               <div className="th-row" style={{ gap: 6 }}>
                 <TheologyIconButton
                   label="Mês anterior"
@@ -231,7 +265,7 @@ export function CalendarPage({
                   onClick={() => {
                     const next = Math.max(0, monthIdx - 1);
                     setMonthIdx(next);
-                    setSelectedDate(`2027-${String(next + 1).padStart(2, '0')}-01`);
+                    setSelectedDate(`${activePlan.year}-${String(next + 1).padStart(2, '0')}-01`);
                   }}
                 >
                   <ChevronLeft size={16} />
@@ -243,7 +277,7 @@ export function CalendarPage({
                   onClick={() => {
                     const next = Math.min(11, monthIdx + 1);
                     setMonthIdx(next);
-                    setSelectedDate(`2027-${String(next + 1).padStart(2, '0')}-01`);
+                    setSelectedDate(`${activePlan.year}-${String(next + 1).padStart(2, '0')}-01`);
                   }}
                 >
                   <ChevronRight size={16} />
@@ -252,7 +286,7 @@ export function CalendarPage({
             </div>
 
             <TheologyCalendar
-              year={2027}
+              year={activePlan.year}
               monthIndex={monthIdx}
               selectedDate={selectedDate}
               markers={markers}
@@ -292,21 +326,21 @@ export function CalendarPage({
                       <TheologyLessonCard
                         dateLabel={
                           rescheduled && rescheduled !== l.date
-                            ? `Reagendada: ${formatDate(rescheduled)} (oficial: ${formatDate(l.date)})`
+                            ? `Reagendada: ${formatDate(rescheduled)} (prevista: ${formatDate(l.date)})`
                             : formatDate(l.date)
                         }
-                        discipline={String(l['Matéria'] ?? '')}
-                        typeLabel={String(l['Tipo'] ?? 'Aula')}
-                        schedule={String(l['Horário'] ?? '')}
-                        topic={String(l['Tópico'] ?? '')}
-                        scripture={String(l['Texto bíblico-base'] ?? '')}
+                        discipline={l.discipline}
+                        typeLabel={l.type}
+                        schedule={l.timeSlot}
+                        topic={l.topic}
+                        scripture={l.scripture}
                         status={rec?.status ?? 'Não'}
                         onOpen={() => onOpenLessonReader(l.id)}
                       />
                       {update && (
                         <div className="th-row" style={{ gap: 8, paddingLeft: 4 }}>
                           <label className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>
-                            Reagendamento pessoal (preserva data oficial):
+                            Reagendamento pessoal (preserva data original):
                           </label>
                           <input
                             type="date"
@@ -342,12 +376,12 @@ export function CalendarPage({
                 {dayAssignments.map(a => (
                   <TheologyCard key={a.id} compact warning>
                     <span className="t-label-md" style={{ color: 'var(--ds-warning-text)' }}>
-                      Entrega prevista · {String(a['Matéria'] ?? '')}
+                      Entrega prevista · {a.discipline}
                     </span>
                     <strong className="t-title-sm" style={{ display: 'block', marginTop: 4 }}>
-                      {String(a['Entrega ou avaliação'] ?? '')}
+                      {a.title}
                     </strong>
-                    <p className="t-body-sm" style={{ marginTop: 4 }}>{String(a['Critério'] ?? '')}</p>
+                    {a.description && <p className="t-body-sm" style={{ marginTop: 4 }}>{a.description}</p>}
                   </TheologyCard>
                 ))}
 
@@ -361,23 +395,25 @@ export function CalendarPage({
             )}
           </TheologyCard>
 
-          <TheologyCard compact>
-            <h4 className="t-title-sm" style={{ marginBottom: 10 }}>Grade semanal oficial</h4>
-            <div className="th-stack-xs">
-              {weeklyGrid
-                .filter(w => String(w['Matéria'] ?? '').trim().length > 0)
-                .map((w, i) => (
-                  <div key={i} className="th-between" style={{ padding: '4px 0' }}>
-                    <span className="t-body-sm">
-                      <strong>{String(w['Dia'] ?? '')}</strong> · {String(w['Matéria'] ?? '')}
-                    </span>
-                    <span className="t-body-sm tabular-nums" style={{ color: 'var(--ds-text-muted)' }}>
-                      {String(w['Horário'] ?? '')}
-                    </span>
-                  </div>
-                ))}
-            </div>
-          </TheologyCard>
+          {activePlan.origin === 'official_2027' && (
+            <TheologyCard compact>
+              <h4 className="t-title-sm" style={{ marginBottom: 10 }}>Grade semanal oficial</h4>
+              <div className="th-stack-xs">
+                {weeklyGrid
+                  .filter(w => String(w['Matéria'] ?? '').trim().length > 0)
+                  .map((w, i) => (
+                    <div key={i} className="th-between" style={{ padding: '4px 0' }}>
+                      <span className="t-body-sm">
+                        <strong>{String(w['Dia'] ?? '')}</strong> · {String(w['Matéria'] ?? '')}
+                      </span>
+                      <span className="t-body-sm tabular-nums" style={{ color: 'var(--ds-text-muted)' }}>
+                        {String(w['Horário'] ?? '')}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </TheologyCard>
+          )}
         </div>
       </div>
     </div>
@@ -385,6 +421,9 @@ export function CalendarPage({
 }
 
 export function LessonsPage({
+  activePlan,
+  planSubjects,
+  planLessons,
   records,
   favorites,
   update,
@@ -392,7 +431,11 @@ export function LessonsPage({
   onOpenReader,
   onStartPomodoroForLesson,
   onCreateNoteForLesson,
+  onOpenNewLessonModal,
 }: {
+  activePlan: AcademicPlanRecord;
+  planSubjects: SubjectRecord[];
+  planLessons: UnifiedLessonItem[];
   records: Record<string, ProgressRecord>;
   favorites: FavoriteItem[];
   update: (type: EntityType, id: string, payload: ProgressPayload) => Promise<void>;
@@ -400,38 +443,45 @@ export function LessonsPage({
   onOpenReader: (lessonId: string) => void;
   onStartPomodoroForLesson: (discipline: string, lessonId: string) => void;
   onCreateNoteForLesson: (discipline: string, title: string, scripture: string) => void;
+  onOpenNewLessonModal?: () => void;
 }) {
   const [search, setSearch] = useState('');
   const [disciplineFilter, setDisciplineFilter] = useState('Todas');
   const [statusFilter, setStatusFilter] = useState('Todos');
   const [typeFilter, setTypeFilter] = useState<'Todos' | 'Aula' | 'Revisão'>('Todos');
-  const [selectedId, setSelectedId] = useState<string | null>(lessons[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(planLessons[0]?.id ?? null);
   const [visibleCount, setVisibleCount] = useState(24);
+
+  const disciplineNames = useMemo(
+    () =>
+      planSubjects
+        .filter(s => !s.deletedAt && s.status !== 'archived')
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map(s => s.name),
+    [planSubjects],
+  );
+
+  const activeDiscFilter =
+    disciplineFilter !== 'Todas' && !disciplineNames.includes(disciplineFilter) ? 'Todas' : disciplineFilter;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return lessons.filter(l => {
-      const text = [
-        l['Tópico'],
-        l['Texto bíblico-base'],
-        l['Leitura prescrita (índice / seção)'],
-        l['Exercício de treinamento baseado na leitura'],
-        l['Matéria'],
-      ]
+    return planLessons.filter(l => {
+      const text = [l.topic, l.scripture, l.prescribedReading, l.exercises, l.discipline, l.description]
         .join(' ')
         .toLowerCase();
       const status = records[`lesson:${l.id}`]?.payload.status ?? 'Não';
-      const type = String(l['Tipo'] ?? 'Aula');
       return (
         (!q || text.includes(q)) &&
-        (disciplineFilter === 'Todas' || l['Matéria'] === disciplineFilter) &&
+        (activeDiscFilter === 'Todas' || l.discipline === activeDiscFilter) &&
         (statusFilter === 'Todos' || status === statusFilter) &&
-        (typeFilter === 'Todos' || type === typeFilter)
+        (typeFilter === 'Todos' || l.type === typeFilter)
       );
     });
-  }, [search, disciplineFilter, statusFilter, typeFilter, records]);
+  }, [planLessons, search, activeDiscFilter, statusFilter, typeFilter, records]);
 
-  const doneCount = lessons.filter(l => records[`lesson:${l.id}`]?.payload.status === 'Sim').length;
+  const doneCount = planLessons.filter(l => records[`lesson:${l.id}`]?.payload.status === 'Sim').length;
+  const pct = planLessons.length > 0 ? Math.round((doneCount / planLessons.length) * 100) : 0;
   const selectedLesson = filtered.find(l => l.id === selectedId) ?? filtered[0] ?? null;
   const selectedRec = selectedLesson ? records[`lesson:${selectedLesson.id}`] : undefined;
   const isFav = selectedLesson
@@ -442,14 +492,25 @@ export function LessonsPage({
     <div className="th-stack-lg">
       <div className="ds-grid-split" style={{ alignItems: 'end' }}>
         <TheologySectionHeader
-          eyebrow="Programa anual 2027"
+          eyebrow={`PROGRAMA ANUAL ${activePlan.year} · ${activePlan.title.toUpperCase()}`}
           title="Aulas e revisões"
-          description="261 encontros oficiais (241 aulas regulares e 20 revisões) com roteiro de 90 minutos, leituras prescritas e exercícios."
+          description={
+            activePlan.origin === 'official_2027'
+              ? `${planLessons.length} encontros (241 aulas regulares + 20 revisões oficiais + personalizadas) com roteiro, leituras prescritas e exercícios.`
+              : `${planLessons.length} encontro(s) planejado(s) em ${activePlan.title}. Crie novas aulas personalizadas quando desejar.`
+          }
+          action={
+            onOpenNewLessonModal && (
+              <TheologyButton size="sm" icon={<Plus size={15} />} onClick={onOpenNewLessonModal}>
+                Nova aula
+              </TheologyButton>
+            )
+          }
         />
         <TheologyProgressCard
           title="Progresso dos encontros"
-          valueLabel={`${doneCount}/${lessonCount}`}
-          percent={Math.round((doneCount / lessonCount) * 100)}
+          valueLabel={`${doneCount}/${planLessons.length}`}
+          percent={pct}
         />
       </div>
 
@@ -462,11 +523,11 @@ export function LessonsPage({
         <select
           className="th-select"
           aria-label="Filtrar por disciplina"
-          value={disciplineFilter}
+          value={activeDiscFilter}
           onChange={e => { setDisciplineFilter(e.target.value); setVisibleCount(24); }}
         >
           <option value="Todas">Todas as disciplinas</option>
-          {disciplines.map(d => <option key={d} value={d}>{d}</option>)}
+          {disciplineNames.map(d => <option key={d} value={d}>{d}</option>)}
         </select>
         <select
           className="th-select"
@@ -491,10 +552,23 @@ export function LessonsPage({
 
       {filtered.length === 0 ? (
         <TheologyEmptyState
-          title="Nenhum encontro encontrado"
-          description="Ajuste a busca ou limpe os filtros para visualizar o cronograma completo de 2027."
-          actionLabel="Limpar filtros"
-          onAction={() => { setSearch(''); setDisciplineFilter('Todas'); setStatusFilter('Todos'); setTypeFilter('Todos'); }}
+          title={planLessons.length === 0 ? `Nenhuma aula cadastrada em ${activePlan.year}` : 'Nenhum encontro encontrado'}
+          description={
+            planLessons.length === 0
+              ? 'Crie a primeira aula deste plano acadêmico ou cadastre disciplinas em Minhas disciplinas.'
+              : `Ajuste a busca ou limpe os filtros para visualizar os encontros de ${activePlan.year}.`
+          }
+          actionLabel={planLessons.length === 0 && onOpenNewLessonModal ? 'Nova aula' : 'Limpar filtros'}
+          onAction={() => {
+            if (planLessons.length === 0 && onOpenNewLessonModal) {
+              onOpenNewLessonModal();
+            } else {
+              setSearch('');
+              setDisciplineFilter('Todas');
+              setStatusFilter('Todos');
+              setTypeFilter('Todos');
+            }
+          }}
         />
       ) : (
         <div className="ds-grid-split" style={{ alignItems: 'start' }}>
@@ -514,11 +588,11 @@ export function LessonsPage({
                 >
                   <TheologyLessonCard
                     dateLabel={formatDate(l.date)}
-                    discipline={String(l['Matéria'] ?? '')}
-                    typeLabel={String(l['Tipo'] ?? 'Aula')}
-                    schedule={String(l['Horário'] ?? '')}
-                    topic={String(l['Tópico'] ?? '')}
-                    scripture={String(l['Texto bíblico-base'] ?? '')}
+                    discipline={l.discipline}
+                    typeLabel={l.type}
+                    schedule={l.timeSlot}
+                    topic={l.topic}
+                    scripture={l.scripture}
                     status={status}
                     onOpen={() => setSelectedId(l.id)}
                   />
@@ -538,12 +612,13 @@ export function LessonsPage({
               <div className="th-between" style={{ alignItems: 'flex-start', flexWrap: 'wrap' }}>
                 <div className="th-stack-xs" style={{ flex: 1 }}>
                   <span className="th-eyebrow">
-                    {formatDate(selectedLesson.date)} · {String(selectedLesson['Matéria'] ?? '')} · {String(selectedLesson['Tipo'] ?? 'Aula')}
+                    {formatDate(selectedLesson.date)} · {selectedLesson.discipline} · {selectedLesson.type}
+                    {!selectedLesson.isOfficial ? ' · Personalizada' : ''}
                   </span>
-                  <h3 className="t-headline-md">{String(selectedLesson['Tópico'] ?? '')}</h3>
+                  <h3 className="t-headline-md">{selectedLesson.topic}</h3>
                   <div className="th-meta-line" style={{ color: 'var(--ds-ocean)' }}>
                     <BookOpen size={14} />
-                    <span>{String(selectedLesson['Texto bíblico-base'] ?? '—')}</span>
+                    <span>{selectedLesson.scripture || '—'}</span>
                   </div>
                 </div>
                 <div className="th-row" style={{ gap: 6 }}>
@@ -555,8 +630,8 @@ export function LessonsPage({
                       onToggleFavorite({
                         kind: 'lesson',
                         targetId: selectedLesson.id,
-                        title: String(selectedLesson['Tópico'] ?? ''),
-                        subtitle: `${formatDate(selectedLesson.date)} · ${String(selectedLesson['Matéria'] ?? '')}`,
+                        title: selectedLesson.topic,
+                        subtitle: `${formatDate(selectedLesson.date)} · ${selectedLesson.discipline}`,
                       })
                     }
                   >
@@ -594,7 +669,7 @@ export function LessonsPage({
                 <TheologyOutlinedButton
                   size="sm"
                   icon={<Timer size={14} />}
-                  onClick={() => onStartPomodoroForLesson(String(selectedLesson['Matéria'] ?? ''), selectedLesson.id)}
+                  onClick={() => onStartPomodoroForLesson(selectedLesson.discipline, selectedLesson.id)}
                 >
                   Pomodoro
                 </TheologyOutlinedButton>
@@ -602,11 +677,7 @@ export function LessonsPage({
                   size="sm"
                   icon={<NotebookPen size={14} />}
                   onClick={() =>
-                    onCreateNoteForLesson(
-                      String(selectedLesson['Matéria'] ?? ''),
-                      String(selectedLesson['Tópico'] ?? ''),
-                      String(selectedLesson['Texto bíblico-base'] ?? ''),
-                    )
+                    onCreateNoteForLesson(selectedLesson.discipline, selectedLesson.topic, selectedLesson.scripture)
                   }
                 >
                   Enviar ao caderno
@@ -617,21 +688,24 @@ export function LessonsPage({
 
               <div className="th-stack-sm">
                 {[
-                  ['Pergunta-guia', selectedLesson['Pergunta-guia']],
-                  ['Leitura preparatória', selectedLesson['Leitura preparatória (livros que você tem)']],
-                  ['Leitura prescrita (índice / seção)', selectedLesson['Leitura prescrita (índice / seção)']],
-                  ['Exercício de treinamento', selectedLesson['Exercício de treinamento baseado na leitura']],
-                  ['Roteiro de 90 minutos', selectedLesson['Roteiro da aula (90 min)']],
-                  ['Evidência de aprendizagem', selectedLesson['Evidência de aprendizagem']],
-                  ['Fonte / edição', selectedLesson['Fonte do índice / observação de edição']],
-                ].map(([label, val]) => (
-                  <div key={String(label)} className="th-stack-xs" style={{ gap: 2 }}>
-                    <strong className="t-label-md" style={{ color: 'var(--ds-gold-text)' }}>{String(label)}</strong>
-                    <p className="t-body-sm" style={{ color: 'var(--ds-text-primary)', whiteSpace: 'pre-wrap' }}>
-                      {String(val ?? '—')}
-                    </p>
-                  </div>
-                ))}
+                  ['Pergunta-guia', selectedLesson.guidingQuestion],
+                  ['Descrição / ementa', selectedLesson.description],
+                  ['Objetivos', selectedLesson.objectives],
+                  ['Leitura preparatória', selectedLesson.raw?.['Leitura preparatória (livros que você tem)']],
+                  ['Leitura prescrita', selectedLesson.prescribedReading],
+                  ['Atividades / roteiro', selectedLesson.activities],
+                  ['Exercício de treinamento', selectedLesson.exercises],
+                  ['Evidência de aprendizagem', selectedLesson.raw?.['Evidência de aprendizagem']],
+                ]
+                  .filter(([, val]) => String(val ?? '').trim().length > 0)
+                  .map(([label, val]) => (
+                    <div key={String(label)} className="th-stack-xs" style={{ gap: 2 }}>
+                      <strong className="t-label-md" style={{ color: 'var(--ds-gold-text)' }}>{String(label)}</strong>
+                      <p className="t-body-sm" style={{ color: 'var(--ds-text-primary)', whiteSpace: 'pre-wrap' }}>
+                        {String(val ?? '—')}
+                      </p>
+                    </div>
+                  ))}
               </div>
 
               <TheologyDivider />
@@ -653,28 +727,35 @@ export function LessonsPage({
 }
 
 export function DevotionalPage({
+  activePlan,
+  planDevotionals,
   records,
   streakDays = 0,
   update,
   onOpenReader,
   onOpenJournal,
+  onEnableDevotionalsForPlan,
 }: {
+  activePlan: AcademicPlanRecord;
+  planDevotionals: Array<Row & { id: string; date: string }>;
   records: Record<string, ProgressRecord>;
   streakDays?: number;
   update: (type: EntityType, id: string, payload: ProgressPayload) => Promise<void>;
   onOpenReader: (devId: string) => void;
   onOpenJournal?: () => void;
+  onEnableDevotionalsForPlan?: () => Promise<void>;
 }) {
   const [search, setSearch] = useState('');
   const [monthFilter, setMonthFilter] = useState('01');
   const [visibleCount, setVisibleCount] = useState(31);
 
-  const featured = devotionals.find(d => !records[`devotional:${d.id}`]?.payload.completed) ?? devotionals[0];
+  const featured =
+    planDevotionals.find(d => !records[`devotional:${d.id}`]?.payload.completed) ?? planDevotionals[0];
   const featuredDone = featured ? Boolean(records[`devotional:${featured.id}`]?.payload.completed) : false;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return devotionals.filter(d => {
+    return planDevotionals.filter(d => {
       const text = [
         d['Leitura bíblica anual (ordem canônica)'],
         d['Leitura devocional'],
@@ -685,20 +766,47 @@ export function DevotionalPage({
         .toLowerCase();
       return (!q || text.includes(q)) && (monthFilter === 'Todos' || d.date.slice(5, 7) === monthFilter);
     });
-  }, [search, monthFilter]);
+  }, [planDevotionals, search, monthFilter]);
 
-  const doneCount = devotionals.filter(d => records[`devotional:${d.id}`]?.payload.completed).length;
+  const totalDevs = planDevotionals.length;
+  const doneCount = planDevotionals.filter(d => records[`devotional:${d.id}`]?.payload.completed).length;
+  const totalPct = totalDevs > 0 ? Math.round((doneCount / totalDevs) * 100) : 0;
   const activeMonthCode = monthFilter === 'Todos' ? '01' : monthFilter;
-  const monthItems = devotionals.filter(d => d.date.slice(5, 7) === activeMonthCode);
+  const monthItems = planDevotionals.filter(d => d.date.slice(5, 7) === activeMonthCode);
   const monthDone = monthItems.filter(d => records[`devotional:${d.id}`]?.payload.completed).length;
   const monthPct = monthItems.length > 0 ? Math.round((monthDone / monthItems.length) * 100) : 0;
+
+  if (totalDevs === 0) {
+    return (
+      <div className="th-stack-lg" data-testid="devotional-page-v4">
+        <TheologySectionHeader
+          eyebrow={`EXPERIÊNCIA EDITORIAL · ${activePlan.title.toUpperCase()}`}
+          title={`Devocional diário ${activePlan.year}`}
+          description="Este plano personalizado foi criado sem a trilha anual de 365 devocionais."
+          action={
+            onOpenJournal && (
+              <TheologyOutlinedButton size="sm" icon={<Lock size={14} />} onClick={onOpenJournal}>
+                Diário privado de oração
+              </TheologyOutlinedButton>
+            )
+          }
+        />
+        <TheologyEmptyState
+          title={`Trilha devocional não ativada em ${activePlan.title}`}
+          description="Você pode ativar a trilha canônica de 365 leituras bíblicas adaptada para este ano acadêmico a qualquer momento, mantendo o progresso independente do plano 2027."
+          actionLabel={onEnableDevotionalsForPlan ? `Ativar 365 devocionais para ${activePlan.year}` : undefined}
+          onAction={onEnableDevotionalsForPlan ? () => void onEnableDevotionalsForPlan() : undefined}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="th-stack-lg" data-testid="devotional-page-v4">
       <TheologySectionHeader
         eyebrow="EXPERIÊNCIA EDITORIAL DE LEITURA BÍBLICA"
-        title="Devocional diário 2027"
-        description="365 dias de leitura canônica das Escrituras, meditação espiritual e modo de leitura imersivo em papel sépia."
+        title={`Devocional diário ${activePlan.year}`}
+        description={`${totalDevs} dias de leitura canônica das Escrituras, meditação espiritual e modo de leitura imersivo em papel sépia.`}
         action={
           onOpenJournal && (
             <TheologyOutlinedButton size="sm" icon={<Lock size={14} />} onClick={onOpenJournal}>
@@ -778,11 +886,11 @@ export function DevotionalPage({
             <TheologyMetricCard
               compact
               label="Progresso anual"
-              value={`${doneCount}/365`}
-              sublabel={`${Math.round((doneCount / 365) * 100)}% do plano canônico`}
+              value={`${doneCount}/${totalDevs}`}
+              sublabel={`${totalPct}% do plano canônico`}
               icon={<BookOpen size={16} />}
               tone="green"
-              percent={Math.round((doneCount / 365) * 100)}
+              percent={totalPct}
             />
             <TheologyMetricCard
               compact
@@ -801,7 +909,7 @@ export function DevotionalPage({
               <div className="th-row" style={{ gap: 8 }}>
                 <CalendarDays size={16} style={{ color: 'var(--ds-devotional)' }} />
                 <strong className="t-title-sm">
-                  Calendário devocional — {MONTH_NAMES[Number(activeMonthCode) - 1] ?? 'Janeiro'} 2027
+                  Calendário devocional — {MONTH_NAMES[Number(activeMonthCode) - 1] ?? 'Janeiro'} {activePlan.year}
                 </strong>
               </div>
               <span className="t-label-sm tabular-nums" style={{ color: 'var(--ds-devotional)' }}>
@@ -850,7 +958,7 @@ export function DevotionalPage({
           value={monthFilter}
           onChange={e => { setMonthFilter(e.target.value); setVisibleCount(31); }}
         >
-          <option value="Todos">Todos os meses (365 dias)</option>
+          <option value="Todos">Todos os meses ({totalDevs} dias)</option>
           {MONTH_NAMES.map((m, i) => (
             <option key={m} value={String(i + 1).padStart(2, '0')}>{m}</option>
           ))}

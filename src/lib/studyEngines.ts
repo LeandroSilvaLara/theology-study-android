@@ -165,9 +165,12 @@ function computeLongestStreak(sortedUniqueIsoDates: string[]): number {
 export function computeRealAnalytics(params: {
   lessons: MinimalCurriculumLesson[];
   totalDevotionals: number;
+  devotionalIds?: string[];
   assignments: MinimalCurriculumAssignment[];
   books?: MinimalCurriculumBook[];
   weeklyGoalMinutes?: number;
+  planYear?: number;
+  planStartDate?: string;
   records: Record<string, ProgressRecord>;
   studySessions: StudySessionRecord[];
   flashcards: FlashcardRecord[];
@@ -178,9 +181,12 @@ export function computeRealAnalytics(params: {
   const {
     lessons,
     totalDevotionals,
+    devotionalIds,
     assignments,
     books = [],
     weeklyGoalMinutes = 300,
+    planYear = 2027,
+    planStartDate,
     records,
     studySessions,
     flashcards,
@@ -199,9 +205,16 @@ export function computeRealAnalytics(params: {
   const completedReviews = reviewLessons.filter(l => records[`lesson:${l.id}`]?.payload.status === 'Sim').length;
   const completedReadings = lessons.filter(l => records[`lesson:${l.id}`]?.payload.readingStatus === 'Concluído').length;
 
-  const completedDevotionals = Object.values(records).filter(
-    r => r.entityType === 'devotional' && Boolean(r.payload.completed),
-  ).length;
+  const devotionalIdSet = devotionalIds ? new Set(devotionalIds) : null;
+  const completedDevotionals =
+    totalDevotionals === 0
+      ? 0
+      : Object.values(records).filter(
+          r =>
+            r.entityType === 'devotional' &&
+            Boolean(r.payload.completed) &&
+            (!devotionalIdSet || devotionalIdSet.has(r.entityId)),
+        ).length;
   const completedAssignments = assignments.filter(
     a => records[`assignment:${a.id}`]?.payload.status === 'Sim',
   ).length;
@@ -276,11 +289,11 @@ export function computeRealAnalytics(params: {
     cursor = addDaysIso(cursor, -1);
   }
 
-  // Official curriculum start date & pre-2027 countdown (never mark future 2027 dates as overdue)
+  // Active plan start date & pre-start countdown (never mark future plan dates as overdue)
   const startDateIso =
     lessons.length > 0
       ? lessons.reduce((min, l) => (l.date < min ? l.date : min), lessons[0].date)
-      : '2027-01-01';
+      : planStartDate || `${planYear}-01-01`;
   const rawDaysUntil = diffDaysIso(todayIso, startDateIso);
   const isPreStart = rawDaysUntil > 0;
   const daysUntilStart = isPreStart ? rawDaysUntil : 0;
@@ -374,8 +387,11 @@ export function computeRealAnalytics(params: {
     {
       id: 'annual-progress',
       title: 'Marco Anual (25%)',
-      description: 'Alcance 25% dos 261 encontros acadêmicos previstos para 2027.',
-      unlocked: annualPercent >= 25,
+      description:
+        lessons.length > 0
+          ? `Alcance 25% dos ${lessons.length} encontros acadêmicos previstos para ${planYear}.`
+          : `Cadastre encontros no plano ${planYear} e alcance 25% de conclusão.`,
+      unlocked: lessons.length > 0 && annualPercent >= 25,
       progressText: `${Math.min(annualPercent, 25)}%/25%`,
       progressPercent: Math.min(100, Math.round((annualPercent / 25) * 100)),
       category: 'academic',
@@ -445,8 +461,9 @@ export function buildPeriodActivitySeries(params: {
   studySessions: StudySessionRecord[];
   todayIso: string;
   disciplineFilter?: string;
+  planYear?: number;
 }): PeriodActivityPoint[] {
-  const { period, lessons, records, studySessions, todayIso, disciplineFilter } = params;
+  const { period, lessons, records, studySessions, todayIso, disciplineFilter, planYear = 2027 } = params;
   const filteredLessons =
     disciplineFilter && disciplineFilter !== 'Todas'
       ? lessons.filter(l => l.discipline === disciplineFilter)
@@ -492,7 +509,6 @@ export function buildPeriodActivitySeries(params: {
   }
 
   if (period === '30d') {
-    // 6 buckets of 5 days covering the last 30 days
     const buckets: PeriodActivityPoint[] = [];
     for (let b = 5; b >= 0; b -= 1) {
       const endIso = addDaysIso(todayIso, -b * 5);
@@ -532,7 +548,7 @@ export function buildPeriodActivitySeries(params: {
       ).length;
       return {
         key: `T${q}`,
-        label: `T${q} 2027`,
+        label: `T${q} ${planYear}`,
         hours: Math.round((mins / 60) * 10) / 10,
         lessons: lCount,
         readings: rCount,
@@ -540,7 +556,7 @@ export function buildPeriodActivitySeries(params: {
     });
   }
 
-  // 'year': all 12 months of 2027
+  // 'year': all 12 months of active planYear
   return PT_MONTHS.map((label, mIdx) => {
     const mm = String(mIdx + 1).padStart(2, '0');
     const mins = filteredSessions
@@ -553,7 +569,7 @@ export function buildPeriodActivitySeries(params: {
       l => l.date.slice(5, 7) === mm && records[`lesson:${l.id}`]?.payload.readingStatus === 'Concluído',
     ).length;
     return {
-      key: `2027-${mm}`,
+      key: `${planYear}-${mm}`,
       label,
       hours: Math.round((mins / 60) * 10) / 10,
       lessons: lCount,

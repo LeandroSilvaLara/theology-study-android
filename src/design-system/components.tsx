@@ -1,4 +1,4 @@
-import React, { useId } from 'react';
+import React, { useEffect, useId } from 'react';
 import {
   AlertCircle,
   BookMarked,
@@ -202,6 +202,7 @@ export interface TheologyCardProps {
   compact?: boolean;
   onClick?: () => void;
   className?: string;
+  style?: React.CSSProperties;
 }
 export function TheologyCard({
   children,
@@ -210,20 +211,21 @@ export function TheologyCard({
   compact = false,
   onClick,
   className = '',
+  style,
 }: TheologyCardProps) {
   const classes = `th-card ${compact ? 'th-card-compact' : ''} ${highlighted ? 'th-card-highlighted' : ''} ${warning ? 'th-card-warning' : ''} ${onClick ? 'th-card-interactive' : ''} ${className}`.trim();
   if (onClick) {
     return (
-      <button type="button" className={classes} onClick={onClick}>
+      <button type="button" className={classes} style={style} onClick={onClick}>
         {children}
       </button>
     );
   }
-  return <section className={classes}>{children}</section>;
+  return <section className={classes} style={style}>{children}</section>;
 }
 
 // 21. TheologyBadge (clean editorial label)
-export type TheologyBadgeTone = 'neutral' | 'primary' | 'gold' | 'success' | 'warning' | 'error';
+export type TheologyBadgeTone = 'neutral' | 'primary' | 'gold' | 'success' | 'warning' | 'error' | 'info' | 'accent';
 export function TheologyBadge({
   children,
   tone = 'neutral',
@@ -233,8 +235,9 @@ export function TheologyBadge({
   tone?: TheologyBadgeTone;
   icon?: React.ReactNode;
 }) {
+  const mappedTone = tone === 'info' ? 'primary' : tone === 'accent' ? 'gold' : tone;
   return (
-    <span className={`th-badge th-badge-${tone}`}>
+    <span className={`th-badge th-badge-${mappedTone}`}>
       {icon}
       <span>{children}</span>
     </span>
@@ -710,6 +713,7 @@ export function TheologySidebar({
   onSelect,
   onToggleCollapse,
   onCloseMobile,
+  brandSubtitle = 'Formação 2027',
   footer,
 }: {
   groups: SidebarGroup[];
@@ -719,6 +723,7 @@ export function TheologySidebar({
   onSelect: (id: string) => void;
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
+  brandSubtitle?: string;
   footer?: React.ReactNode;
 }) {
   return (
@@ -731,7 +736,7 @@ export function TheologySidebar({
             </span>
             <span className="ds-brand-copy">
               <strong>Plano Teológico</strong>
-              <span>Formação 2027</span>
+              <span>{brandSubtitle}</span>
             </span>
           </button>
           <TheologyIconButton
@@ -824,6 +829,7 @@ export function TheologyDialog({
   open,
   title,
   description,
+  width,
   onClose,
   actions,
   children,
@@ -831,14 +837,31 @@ export function TheologyDialog({
   open: boolean;
   title: string;
   description?: string;
+  width?: number;
   onClose: () => void;
   actions?: React.ReactNode;
   children?: React.ReactNode;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div className="th-backdrop" role="dialog" aria-modal="true" aria-label={title} onClick={onClose}>
-      <div className="th-dialog" onClick={e => e.stopPropagation()}>
+      <div
+        className="th-dialog"
+        style={width ? { maxWidth: width, width: '100%' } : undefined}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="th-between" style={{ marginBottom: 12 }}>
           <h3 className="t-headline-md">{title}</h3>
           <TheologyIconButton label="Fechar diálogo" onClick={onClose}>
@@ -857,6 +880,75 @@ export function TheologyDialog({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// Accessible toggle switch for DS 4.1
+export function TheologySwitch({
+  checked,
+  onChange,
+  label,
+  description,
+  disabled = false,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+}) {
+  const id = useId();
+  return (
+    <div
+      className="th-between"
+      style={{
+        gap: 12,
+        padding: '10px 12px',
+        borderRadius: 12,
+        border: '1px solid var(--ds-border-subtle)',
+        background: 'var(--ds-surface)',
+        opacity: disabled ? 0.6 : 1,
+      }}
+    >
+      <label htmlFor={id} style={{ flex: 1, cursor: disabled ? 'default' : 'pointer' }}>
+        <div className="t-label-md" style={{ color: 'var(--ds-text-primary)' }}>{label}</div>
+        {description && (
+          <div className="t-body-sm" style={{ color: 'var(--ds-text-muted)', marginTop: 2 }}>{description}</div>
+        )}
+      </label>
+      <button
+        id={id}
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        style={{
+          width: 44,
+          height: 24,
+          borderRadius: 999,
+          border: 0,
+          padding: 2,
+          cursor: disabled ? 'not-allowed' : 'pointer',
+          background: checked ? 'var(--ds-academic)' : 'var(--ds-border)',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: checked ? 'flex-end' : 'flex-start',
+          transition: 'background 150ms ease',
+          flexShrink: 0,
+        }}
+      >
+        <span
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: '50%',
+            background: '#FFFFFF',
+            boxShadow: '0 1px 2px rgba(0,0,0,0.2)',
+          }}
+        />
+      </button>
     </div>
   );
 }
@@ -1185,18 +1277,21 @@ export function TheologyEmptyState({
   description,
   actionLabel,
   onAction,
+  action,
 }: {
   title: string;
   description: string;
   actionLabel?: string;
   onAction?: () => void;
+  action?: React.ReactNode;
 }) {
   return (
     <div className="th-empty">
       <BookOpen size={28} style={{ color: 'var(--ds-gold-text)' }} aria-hidden="true" />
       <h3 className="t-title-lg">{title}</h3>
       <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)', maxWidth: 420 }}>{description}</p>
-      {actionLabel && onAction && (
+      {action}
+      {!action && actionLabel && onAction && (
         <TheologyButton size="sm" onClick={onAction}>{actionLabel}</TheologyButton>
       )}
     </div>
@@ -1423,4 +1518,22 @@ export {
   TheologyActivityTimeline,
   TheologyAchievementCard,
 } from './componentsV4';
+
+// Design System 4.1 Exports (RF01–RF07)
+export {
+  TheologyGoogleSignInButton,
+  TheologyAccountCard,
+  TheologySyncStatus,
+  TheologySyncDialog,
+  TheologyAcademicPlanSelector,
+  TheologyAcademicPlanCard,
+  TheologySubjectForm,
+  TheologyBookForm,
+  TheologyBookSelector,
+  TheologyReadingPlanner,
+  TheologyConfirmationDialog,
+  type SubjectFormValues,
+  type BookFormSubmitValues,
+  type ReadingPlanFormValues,
+} from './componentsV41';
 

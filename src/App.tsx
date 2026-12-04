@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   BarChart3,
@@ -7,11 +7,10 @@ import {
   BookOpen,
   Bookmark,
   CalendarDays,
-  Cloud,
-  CloudOff,
   Compass,
   Database,
   FileText,
+  FolderKanban,
   GraduationCap,
   Heart,
   HelpCircle,
@@ -27,25 +26,31 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import {
+  TheologyAcademicPlanSelector,
   TheologyAvatar,
   TheologyDialog,
   TheologyLoadingState,
   TheologySearchBar,
   TheologySidebar,
   TheologySnackbar,
+  TheologySyncDialog,
+  TheologySyncStatus,
   TheologyThemeSelector,
   TheologyTopAppBar,
+  type BookFormSubmitValues,
+  type ReadingPlanFormValues,
   type SidebarGroup,
+  type SubjectFormValues,
 } from './design-system/components';
 import { applyDocumentTheme } from './design-system/tokens';
 import {
-  assignments,
-  books,
-  devotionals,
-  disciplines,
+  assignments as officialAssignments,
+  books as officialBooks,
+  devotionals as officialDevotionals,
+  disciplines as officialDisciplines,
   formatDate,
   indexes,
-  lessons,
+  lessons as officialLessons,
   todayISO,
 } from './lib/plan';
 import {
@@ -53,12 +58,19 @@ import {
   db,
   DEFAULT_PREFERENCES,
   deleteScopeRecords,
+  enqueueSyncOutbox,
   favoriteKey,
-  getRecord,
+  getPendingOutboxCount,
   loadPreferences,
+  OFFICIAL_PLAN_2027_ID,
   recordKey,
   savePreferences,
   saveRecord,
+  type AcademicPlanRecord,
+  type BookReadingStatus,
+  type BookRecord,
+  type CustomAssignmentRecord,
+  type CustomLessonRecord,
   type DevotionalJournalEntry,
   type EntityType,
   type FavoriteItem,
@@ -67,28 +79,59 @@ import {
   type ProgressRecord,
   type QuizAttemptRecord,
   type StudySessionRecord,
+  type SubjectBookCrossRef,
+  type SubjectBookPriority,
+  type SubjectBookReadingType,
+  type SubjectRecord,
   type TextHighlight,
   type TheologicalNote,
   type UserWebPreferences,
 } from './lib/db';
 import {
+  buildDuplicatedPlanBundle,
+  buildOfficial2027Subjects,
+  buildUnifiedLibraryCatalog,
+  createOfficial2027Plan,
+  generateUuid,
+  resolvePlanScopedRecords,
+  resolvePlanScopedSessions,
+  shiftIsoDateToYear,
+  type UnifiedAssignmentItem,
+  type UnifiedBookItem,
+  type UnifiedLessonItem,
+} from './lib/planEngine';
+import {
   calculateSm2Review,
   computeRealAnalytics,
   formatCsvReport,
   formatMarkdownSummary,
+  matchesDiscipline,
   validateBackupEnvelope,
   type Sm2Quality,
 } from './lib/studyEngines';
-import { supabase, syncProgress } from './lib/supabase';
+import {
+  cloudConfigured,
+  inspectGuestMigrationNeed,
+  mapSupabaseUser,
+  migrateGuestDataToAccount,
+  signInWithGoogle,
+  signOutAccount,
+  supabase,
+  syncProgress,
+  type AuthenticatedGoogleUser,
+  type CloudSyncVisualState,
+  type GuestMigrationSummary,
+} from './lib/supabase';
 import { DashboardPage, type AppPage } from './pages/DashboardPage';
+import { PlansPage, type CreateOrDuplicatePlanInput } from './pages/PlansPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { DisciplinesPage } from './pages/DisciplinesPage';
 import { CalendarPage, DevotionalPage, LessonsPage } from './pages/AcademicPages';
+import { DynamicLibraryPage } from './pages/DynamicLibraryPage';
 import {
   DeliveriesPage,
   FlashcardsPage,
   IndexesPage,
-  LibraryPage,
   PomodoroPage,
   QuizzesPage,
 } from './pages/LearningPages';
@@ -104,15 +147,20 @@ import {
   SyncSettingsPage,
 } from './pages/PersonalAndSettingsPages';
 import { ReadingModeModal, type ReadingModeItem } from './components/ReadingModeModal';
+import {
+  CustomAssignmentModal,
+  CustomLessonModal,
+  type CustomAssignmentFormValues,
+  type CustomLessonFormValues,
+} from './components/CustomLessonModal';
 
 const DevComponentGallery = lazy(() => import('./design-system/ComponentGallery'));
 
-type User = { id: string; email?: string } | null;
-
 const PAGE_META: Record<AppPage, { group: string; title: string }> = {
   dashboard: { group: 'Minha jornada', title: 'Visão geral' },
+  plans: { group: 'Minha jornada', title: 'Planos acadêmicos' },
   analytics: { group: 'Minha jornada', title: 'Minha evolução' },
-  disciplines: { group: 'Aprendizagem', title: 'Disciplinas' },
+  disciplines: { group: 'Aprendizagem', title: 'Minhas disciplinas' },
   calendar: { group: 'Minha jornada', title: 'Calendário' },
   lessons: { group: 'Minha jornada', title: 'Aulas' },
   devotional: { group: 'Minha jornada', title: 'Devocionais' },
@@ -131,32 +179,55 @@ const PAGE_META: Record<AppPage, { group: string; title: string }> = {
   method: { group: 'Configurações', title: 'Método e fontes' },
   backup: { group: 'Configurações', title: 'Backup' },
   settings: { group: 'Configurações', title: 'Dados e sincronização' },
-  gallery: { group: 'Design System 4.0', title: 'Galeria de componentes' },
+  gallery: { group: 'Design System 4.1', title: 'Galeria de componentes' },
 };
 
 export default function App() {
   const initialPage: AppPage =
-    import.meta.env.DEV && typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('gallery') === '1'
+    import.meta.env.DEV &&
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('gallery') === '1'
       ? 'gallery'
       : 'dashboard';
 
   const [page, setPage] = useState<AppPage>(initialPage);
   const [mobileMenu, setMobileMenu] = useState(false);
-  const [user, setUser] = useState<User>(null);
-  const scope = user?.id ?? 'guest';
+  const [authUser, setAuthUser] = useState<AuthenticatedGoogleUser | null>(null);
+  const scope = authUser?.id ?? 'guest';
 
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
   const [prefs, setPrefs] = useState<UserWebPreferences>(() => DEFAULT_PREFERENCES('guest'));
-  const [records, setRecords] = useState<Record<string, ProgressRecord>>({});
+
+  // Dynamic multi-year, subjects, books, M:N, custom lessons/assignments state (Dexie v3)
+  const [plans, setPlans] = useState<AcademicPlanRecord[]>(() => [createOfficial2027Plan('guest')]);
+  const [allSubjects, setAllSubjects] = useState<SubjectRecord[]>(() =>
+    buildOfficial2027Subjects('guest', officialDisciplines),
+  );
+  const [customBooks, setCustomBooks] = useState<BookRecord[]>([]);
+  const [subjectBooks, setSubjectBooks] = useState<SubjectBookCrossRef[]>([]);
+  const [customLessons, setCustomLessons] = useState<CustomLessonRecord[]>([]);
+  const [customAssignments, setCustomAssignments] = useState<CustomAssignmentRecord[]>([]);
+  const [allUserRecords, setAllUserRecords] = useState<ProgressRecord[]>([]);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(0);
+
+  // Personal learning state
   const [notes, setNotes] = useState<TheologicalNote[]>([]);
   const [journal, setJournal] = useState<DevotionalJournalEntry[]>([]);
-  const [studySessions, setStudySessions] = useState<StudySessionRecord[]>([]);
+  const [allStudySessions, setAllStudySessions] = useState<StudySessionRecord[]>([]);
   const [flashcards, setFlashcards] = useState<FlashcardRecord[]>([]);
   const [quizAttempts, setQuizAttempts] = useState<QuizAttemptRecord[]>([]);
   const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
   const [highlights, setHighlights] = useState<TextHighlight[]>([]);
 
-  const [syncState, setSyncState] = useState<'local' | 'ready' | 'syncing' | 'synced' | 'error'>('local');
+  // Auth, sync dialog & UI modals state
+  const [syncDialogOpen, setSyncDialogOpen] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [syncStatusOverride, setSyncStatusOverride] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
   const [syncMessage, setSyncMessage] = useState('');
+  const [guestMigration, setGuestMigration] = useState<GuestMigrationSummary | null>(null);
   const [toast, setToast] = useState('');
   const [restoreError, setRestoreError] = useState('');
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
@@ -166,38 +237,79 @@ export default function App() {
   const [noteDraft, setNoteDraft] = useState<{ discipline: string; title: string; scripture: string } | null>(null);
   const [selectedDiscipline, setSelectedDiscipline] = useState<string | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [newLessonModalOpen, setNewLessonModalOpen] = useState(false);
+  const [newAssignmentModalOpen, setNewAssignmentModalOpen] = useState(false);
 
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
-  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
-  const [busy, setBusy] = useState(false);
   const syncTimer = useRef<number | null>(null);
 
-  // Load all persisted data for current scope
+  // Load all persisted Dexie v3 data for current scope (and idempotently seed official 2027 plan & subjects)
   const refreshAllData = useCallback(async () => {
-    const [recList, loadedPrefs, noteList, journalList, sessList, cardList, attemptList, favList, hlList] =
-      await Promise.all([
-        allRecords(scope),
-        loadPreferences(scope),
-        db.notes.where('scope').equals(scope).reverse().sortBy('updatedAt'),
-        db.journal.where('scope').equals(scope).reverse().sortBy('date'),
-        db.studySessions.where('scope').equals(scope).reverse().sortBy('completedAt'),
-        db.flashcards.where('scope').equals(scope).sortBy('dueDate'),
-        db.quizAttempts.where('scope').equals(scope).reverse().sortBy('completedAt'),
-        db.favorites.where('scope').equals(scope).reverse().sortBy('createdAt'),
-        db.highlights.where('scope').equals(scope).reverse().sortBy('createdAt'),
-      ]);
-    const map: Record<string, ProgressRecord> = {};
-    recList.forEach(r => { map[`${r.entityType}:${r.entityId}`] = r; });
-    setRecords(map);
+    let existingPlans = await db.academicPlans.where('scope').equals(scope).toArray();
+    const hasOfficial = existingPlans.some(p => p.id === OFFICIAL_PLAN_2027_ID && !p.deletedAt);
+    if (!hasOfficial) {
+      const seededPlan = createOfficial2027Plan(scope);
+      await db.academicPlans.put(seededPlan);
+      existingPlans = await db.academicPlans.where('scope').equals(scope).toArray();
+    }
+
+    let existingSubjects = await db.subjects.where('scope').equals(scope).toArray();
+    const hasOfficialSubjects = existingSubjects.some(
+      s => s.academicPlanId === OFFICIAL_PLAN_2027_ID && !s.deletedAt,
+    );
+    if (!hasOfficialSubjects) {
+      const seededSubs = buildOfficial2027Subjects(scope, officialDisciplines);
+      await db.subjects.bulkPut(seededSubs);
+      existingSubjects = await db.subjects.where('scope').equals(scope).toArray();
+    }
+
+    const [
+      recList,
+      loadedPrefs,
+      bookList,
+      crossRefList,
+      customLessonList,
+      customAssignList,
+      noteList,
+      journalList,
+      sessList,
+      cardList,
+      attemptList,
+      favList,
+      hlList,
+      pendingCount,
+    ] = await Promise.all([
+      allRecords(scope),
+      loadPreferences(scope),
+      db.customBooks.where('scope').equals(scope).toArray(),
+      db.subjectBooks.where('scope').equals(scope).toArray(),
+      db.customLessons.where('scope').equals(scope).toArray(),
+      db.customAssignments.where('scope').equals(scope).toArray(),
+      db.notes.where('scope').equals(scope).reverse().sortBy('updatedAt'),
+      db.journal.where('scope').equals(scope).reverse().sortBy('date'),
+      db.studySessions.where('scope').equals(scope).reverse().sortBy('completedAt'),
+      db.flashcards.where('scope').equals(scope).sortBy('dueDate'),
+      db.quizAttempts.where('scope').equals(scope).reverse().sortBy('completedAt'),
+      db.favorites.where('scope').equals(scope).reverse().sortBy('createdAt'),
+      db.highlights.where('scope').equals(scope).reverse().sortBy('createdAt'),
+      getPendingOutboxCount(scope),
+    ]);
+
+    setPlans(existingPlans.filter(p => !p.deletedAt).sort((a, b) => a.year - b.year || a.title.localeCompare(b.title)));
+    setAllSubjects(existingSubjects.filter(s => !s.deletedAt));
+    setCustomBooks(bookList.filter(b => !b.deletedAt));
+    setSubjectBooks(crossRefList.filter(sb => !sb.deletedAt));
+    setCustomLessons(customLessonList.filter(l => !l.deletedAt));
+    setCustomAssignments(customAssignList.filter(a => !a.deletedAt));
+    setAllUserRecords(recList);
     setPrefs(loadedPrefs);
     setNotes(noteList);
     setJournal(journalList);
-    setStudySessions(sessList);
+    setAllStudySessions(sessList);
     setFlashcards(cardList);
     setQuizAttempts(attemptList);
     setFavorites(favList);
     setHighlights(hlList);
+    setPendingOutboxCount(pendingCount);
   }, [scope]);
 
   useEffect(() => {
@@ -214,7 +326,19 @@ export default function App() {
     return () => mq.removeEventListener?.('change', onChange);
   }, [prefs.themeMode, prefs.readingFontScale, prefs.readingLineHeight]);
 
-  // Keyboard shortcuts: Ctrl/Cmd+K for global search, Escape to close
+  // Online / offline network state listener
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Keyboard shortcuts: Ctrl/Cmd+K for global search
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -226,18 +350,30 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Supabase auth session listener
+  // Real Supabase Google OAuth session listener + guest data migration check (RF01)
   useEffect(() => {
     if (!supabase) return;
     let alive = true;
-    void supabase.auth.getSession().then(({ data }) => {
+    const handleSessionUser = async (rawUser: Parameters<typeof mapSupabaseUser>[0]) => {
+      const mapped = mapSupabaseUser(rawUser);
       if (!alive) return;
-      setUser(data.session?.user ? { id: data.session.user.id, email: data.session.user.email } : null);
-      setSyncState(data.session?.user ? 'ready' : 'local');
-    });
+      setAuthUser(mapped);
+      if (mapped) {
+        const migration = await inspectGuestMigrationNeed(mapped.id);
+        if (alive) {
+          setGuestMigration(migration.hasLocalGuestData ? migration : null);
+          if (migration.hasLocalGuestData) {
+            setSyncDialogOpen(true);
+          }
+        }
+      } else {
+        setGuestMigration(null);
+      }
+    };
+
+    void supabase.auth.getSession().then(({ data }) => void handleSessionUser(data.session?.user));
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ? { id: session.user.id, email: session.user.email } : null);
-      setSyncState(session?.user ? 'ready' : 'local');
+      void handleSessionUser(session?.user);
     });
     return () => {
       alive = false;
@@ -247,7 +383,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(''), 3000);
+    const t = window.setTimeout(() => setToast(''), 3200);
     return () => window.clearTimeout(t);
   }, [toast]);
 
@@ -264,75 +400,1403 @@ export default function App() {
     [scope],
   );
 
-  const performSync = useCallback(async () => {
-    if (!user || !supabase) {
-      setPage('settings');
-      return;
-    }
-    setBusy(true);
-    setSyncState('syncing');
-    setSyncMessage('Sincronizando seus registros locais com a nuvem…');
-    try {
-      const result = await syncProgress(user.id);
-      await refreshAllData();
-      setSyncState('synced');
-      setSyncMessage(`Sincronização concluída: ${result.pulled} recebidos e ${result.pushed} enviados.`);
-    } catch (e) {
-      setSyncState('error');
-      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível sincronizar.');
-    } finally {
-      setBusy(false);
-    }
-  }, [user, refreshAllData]);
+  // Derived active academic plan (RF03)
+  const activePlan = useMemo<AcademicPlanRecord>(() => {
+    const targetId = prefs.activePlanId || OFFICIAL_PLAN_2027_ID;
+    return (
+      plans.find(p => p.id === targetId && !p.deletedAt) ??
+      plans.find(p => !p.deletedAt && p.status !== 'archived') ??
+      plans[0] ??
+      createOfficial2027Plan(scope)
+    );
+  }, [plans, prefs.activePlanId, scope]);
 
-  const update = useCallback(
-    async (type: EntityType, id: string, payload: ProgressPayload) => {
-      await saveRecord(type, id, payload, scope);
-      const r = await getRecord(type, id, scope);
-      if (r) setRecords(prev => ({ ...prev, [`${r.entityType}:${r.entityId}`]: r }));
-      setToast('Progresso salvo localmente.');
-      if (user && supabase) {
-        setSyncState('ready');
-        if (syncTimer.current !== null) window.clearTimeout(syncTimer.current);
-        syncTimer.current = window.setTimeout(() => {
-          void performSync();
-        }, 1800);
-      }
-    },
-    [scope, user, performSync],
+  // Active plan subjects (RF04)
+  const planSubjects = useMemo(
+    () =>
+      allSubjects
+        .filter(s => !s.deletedAt && s.academicPlanId === activePlan.id)
+        .sort((a, b) => a.sortOrder - b.sortOrder),
+    [allSubjects, activePlan.id],
   );
 
-  // Real analytics computed exclusively from persisted student records
+  const activeDisciplineNames = useMemo(
+    () => planSubjects.filter(s => s.status !== 'archived').map(s => s.name),
+    [planSubjects],
+  );
+
+  // Plan-scoped progress records & study sessions (Strict multi-year isolation!)
+  const records = useMemo(
+    () => resolvePlanScopedRecords(allUserRecords, activePlan.id),
+    [allUserRecords, activePlan.id],
+  );
+
+  const studySessions = useMemo(
+    () => resolvePlanScopedSessions(allStudySessions, activePlan.id),
+    [allStudySessions, activePlan.id],
+  );
+
+  // Unified Library Catalog (109 official + personal books + overrides)
+  const favoriteBookIds = useMemo(
+    () => new Set(favorites.filter(f => f.kind === 'book').map(f => f.targetId)),
+    [favorites],
+  );
+
+  const catalogBooks = useMemo(
+    () =>
+      buildUnifiedLibraryCatalog({
+        officialBooks,
+        customBooks,
+        records,
+        favoriteBookIds,
+      }),
+    [customBooks, records, favoriteBookIds],
+  );
+
+  // Active plan lessons: official 2027 + custom for official_2027, strictly custom for other plans
+  const planLessons = useMemo<UnifiedLessonItem[]>(() => {
+    const subjectById = new Map(planSubjects.map(s => [s.id, s]));
+    const customList: UnifiedLessonItem[] = customLessons
+      .filter(l => !l.deletedAt && !l.archived && l.academicPlanId === activePlan.id)
+      .map(l => ({
+        id: l.id,
+        date: l.date,
+        discipline: subjectById.get(l.subjectId)?.name ?? l.disciplineName,
+        subjectId: l.subjectId,
+        type: l.lessonType,
+        timeSlot: l.timeSlot,
+        durationMinutes: l.durationMinutes,
+        topic: l.title,
+        description: l.description,
+        objectives: l.objectives,
+        scripture: l.scriptureRef,
+        prescribedReading: l.prescribedReading,
+        activities: l.activities,
+        exercises: l.exercises,
+        guidingQuestion: l.guidingQuestion,
+        linkedBookIds: l.linkedBookIds,
+        isOfficial: false,
+      }));
+
+    if (activePlan.origin === 'official_2027') {
+      const officialMapped: UnifiedLessonItem[] = officialLessons.map(l => {
+        const disc = String(l['Matéria'] ?? '');
+        const matchedSubj = planSubjects.find(
+          s => s.officialDisciplineKey === disc || matchesDiscipline(disc, s.name),
+        );
+        return {
+          id: l.id,
+          date: l.date,
+          discipline: matchedSubj?.name ?? disc,
+          subjectId: matchedSubj?.id ?? '',
+          type: String(l['Tipo'] ?? 'Aula'),
+          timeSlot: String(l['Horário'] ?? '19:30–21:00'),
+          durationMinutes: 90,
+          topic: String(l['Tópico'] ?? ''),
+          description: '',
+          objectives: '',
+          scripture: String(l['Texto bíblico-base'] ?? ''),
+          prescribedReading: String(l['Leitura prescrita (índice / seção)'] ?? ''),
+          activities: String(l['Roteiro da aula (90 min)'] ?? ''),
+          exercises: String(l['Exercício de treinamento baseado na leitura'] ?? ''),
+          guidingQuestion: String(l['Pergunta-guia'] ?? ''),
+          linkedBookIds: [],
+          isOfficial: true,
+          raw: l,
+        };
+      });
+      return [...officialMapped, ...customList].sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    return customList.sort((a, b) => a.date.localeCompare(b.date));
+  }, [activePlan.id, activePlan.origin, customLessons, planSubjects]);
+
+  // Active plan assignments
+  const planAssignments = useMemo<UnifiedAssignmentItem[]>(() => {
+    const subjectById = new Map(planSubjects.map(s => [s.id, s]));
+    const customList: UnifiedAssignmentItem[] = customAssignments
+      .filter(a => !a.deletedAt && !a.archived && a.academicPlanId === activePlan.id)
+      .map(a => ({
+        id: a.id,
+        date: a.date,
+        discipline: subjectById.get(a.subjectId)?.name ?? a.disciplineName,
+        subjectId: a.subjectId,
+        title: a.title,
+        weight: a.weight,
+        description: a.description,
+        isOfficial: false,
+      }));
+
+    if (activePlan.origin === 'official_2027') {
+      const officialMapped: UnifiedAssignmentItem[] = officialAssignments.map(a => {
+        const disc = String(a['Matéria'] ?? '');
+        const matchedSubj = planSubjects.find(
+          s => s.officialDisciplineKey === disc || matchesDiscipline(disc, s.name),
+        );
+        return {
+          id: a.id,
+          date: a.date,
+          discipline: matchedSubj?.name ?? disc,
+          subjectId: matchedSubj?.id ?? '',
+          title: String(a['Entrega ou avaliação'] ?? ''),
+          weight: String(a['Modelo (aba Modelos)'] ?? ''),
+          description: String(a['Critério'] ?? ''),
+          isOfficial: true,
+        };
+      });
+      return [...officialMapped, ...customList].sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    return customList.sort((a, b) => a.date.localeCompare(b.date));
+  }, [activePlan.id, activePlan.origin, customAssignments, planSubjects]);
+
+  // Active plan devotionals (365 official when enabled on plan, 0 otherwise)
+  const planDevotionals = useMemo<typeof officialDevotionals>(() => {
+    if (!activePlan.includeOfficialDevotionals) return [];
+    if (activePlan.year === 2027) return officialDevotionals;
+    return officialDevotionals.map(d => ({
+      ...d,
+      date: shiftIsoDateToYear(d.date, activePlan.year, 'keep_month_day') || d.date,
+    }));
+  }, [activePlan.includeOfficialDevotionals, activePlan.year]);
+
+  // Active plan books for analytics denominators
+  const planBooksForAnalytics = useMemo(() => {
+    const linkedIds = new Set(
+      subjectBooks
+        .filter(sb => !sb.deletedAt && sb.academicPlanId === activePlan.id)
+        .map(sb => sb.bookId),
+    );
+    if (activePlan.origin === 'official_2027') {
+      return catalogBooks
+        .filter(b => !b.archived && (b.isOfficial || linkedIds.has(b.id)))
+        .map(b => ({ id: b.id, discipline: b.disciplineLabel }));
+    }
+    return catalogBooks
+      .filter(b => !b.archived && linkedIds.has(b.id))
+      .map(b => ({ id: b.id, discipline: b.disciplineLabel }));
+  }, [activePlan.id, activePlan.origin, catalogBooks, subjectBooks]);
+
+  // Real dynamic analytics for the active plan (Zero hardcoded 261/365/109/38!)
   const analytics = useMemo(
     () =>
       computeRealAnalytics({
-        lessons: lessons.map(l => ({
+        lessons: planLessons.map(l => ({
           id: l.id,
           date: l.date,
-          discipline: String(l['Matéria'] ?? ''),
-          type: String(l['Tipo'] ?? 'Aula'),
+          discipline: l.discipline,
+          type: l.type,
         })),
-        totalDevotionals: devotionals.length,
-        assignments: assignments.map(a => ({ id: a.id, date: a.date })),
-        books: books.map(b => ({ id: b.id, discipline: String(b['Matéria'] ?? '') })),
+        totalDevotionals: planDevotionals.length,
+        devotionalIds: planDevotionals.map(d => d.id),
+        assignments: planAssignments.map(a => ({ id: a.id, date: a.date })),
+        books: planBooksForAnalytics,
         records,
         studySessions,
         flashcards,
         quizAttempts,
         notes,
         todayIso: todayISO(),
-        weeklyGoalMinutes: Math.max(60, Math.round(prefs.weeklyHoursGoal * 60)),
+        weeklyGoalMinutes: Math.max(60, Math.round((activePlan.weeklyHoursGoal || prefs.weeklyHoursGoal) * 60)),
+        planStartDate: activePlan.startDate,
       }),
-    [records, studySessions, flashcards, quizAttempts, notes, prefs.weeklyHoursGoal],
+    [
+      planLessons,
+      planDevotionals,
+      planAssignments,
+      planBooksForAnalytics,
+      records,
+      studySessions,
+      flashcards,
+      quizAttempts,
+      notes,
+      activePlan.weeklyHoursGoal,
+      activePlan.startDate,
+      prefs.weeklyHoursGoal,
+    ],
   );
 
   const nextLesson = useMemo(
-    () => lessons.find(l => l.date >= todayISO()) ?? lessons[0],
-    [],
+    () => planLessons.find(l => l.date >= todayISO()) ?? planLessons[0],
+    [planLessons],
   );
   const todayDevotional = useMemo(
-    () => devotionals.find(d => d.date === todayISO()) ?? devotionals.find(d => d.date >= todayISO()) ?? devotionals[0],
-    [],
+    () =>
+      planDevotionals.find(d => d.date === todayISO()) ??
+      planDevotionals.find(d => d.date >= todayISO()) ??
+      planDevotionals[0],
+    [planDevotionals],
+  );
+
+  // Derive 8-state visual CloudSyncVisualState (RF02)
+  const syncVisualState: CloudSyncVisualState = useMemo(() => {
+    if (!cloudConfigured) return 'unconfigured';
+    if (!authUser) return 'local';
+    if (syncStatusOverride === 'syncing') return 'syncing';
+    if (syncStatusOverride === 'error') return 'error';
+    if (!isOnline) return 'offline';
+    if (pendingOutboxCount > 0) return 'pending';
+    if (syncStatusOverride === 'synced' || prefs.lastSyncedAt) return 'synced';
+    return 'connected';
+  }, [authUser, isOnline, pendingOutboxCount, prefs.lastSyncedAt, syncStatusOverride]);
+
+  // Cloud sync execution (RF02)
+  const performSync = useCallback(async () => {
+    if (!authUser || !supabase) {
+      setSyncDialogOpen(true);
+      return;
+    }
+    if (!isOnline) {
+      setSyncMessage('Sem conexão com a internet. Suas alterações estão salvas na fila offline.');
+      return;
+    }
+    setSyncBusy(true);
+    setSyncStatusOverride('syncing');
+    setSyncMessage('Sincronizando planos, disciplinas, biblioteca e progresso com a nuvem…');
+    try {
+      const result = await syncProgress(authUser.id);
+      await updatePrefs({ lastSyncedAt: new Date().toISOString() });
+      await refreshAllData();
+      setSyncStatusOverride('synced');
+      setSyncMessage(
+        `Sincronização concluída: ${result.pushed} enviado(s) e ${result.pulled} recebido(s).`,
+      );
+      setToast('Dados sincronizados com a nuvem.');
+    } catch (e) {
+      setSyncStatusOverride('error');
+      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível sincronizar agora.');
+    } finally {
+      setSyncBusy(false);
+    }
+  }, [authUser, isOnline, refreshAllData, updatePrefs]);
+
+  // Auto-sync when regaining network connectivity
+  useEffect(() => {
+    if (isOnline && authUser && supabase && prefs.autoSync && pendingOutboxCount > 0 && !syncBusy) {
+      void performSync();
+    }
+  }, [isOnline, authUser, prefs.autoSync, pendingOutboxCount, syncBusy, performSync]);
+
+  const scheduleAutoSync = useCallback(() => {
+    if (!authUser || !supabase || !prefs.autoSync || !isOnline) return;
+    if (syncTimer.current !== null) window.clearTimeout(syncTimer.current);
+    syncTimer.current = window.setTimeout(() => {
+      void performSync();
+    }, 2000);
+  }, [authUser, prefs.autoSync, isOnline, performSync]);
+
+  // Save plan-scoped progress record + enqueue Outbox
+  const update = useCallback(
+    async (type: EntityType, id: string, payload: ProgressPayload) => {
+      const targetPlanId = type === 'book' ? OFFICIAL_PLAN_2027_ID : activePlan.id;
+      await saveRecord(type, id, payload, scope, targetPlanId);
+      await refreshAllData();
+      setToast('Progresso salvo localmente.');
+      scheduleAutoSync();
+    },
+    [activePlan.id, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  // ============================================================================
+  // RF01 & RF02 — Google Auth & Guest Migration Handlers
+  // ============================================================================
+  const handleSignInGoogle = useCallback(async (switchAccount = false) => {
+    setAuthLoading(true);
+    setSyncMessage('');
+    try {
+      await signInWithGoogle({ switchAccount });
+    } catch (e) {
+      setSyncStatusOverride('error');
+      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível conectar com o Google.');
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleSignOutGoogle = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      await signOutAccount();
+      setAuthUser(null);
+      setGuestMigration(null);
+      setSyncStatusOverride('idle');
+      setSyncMessage('Conta desconectada. Seus dados locais permanecem preservados neste dispositivo.');
+      setToast('Sessão encerrada com segurança.');
+    } catch (e) {
+      setSyncStatusOverride('error');
+      setSyncMessage(e instanceof Error ? e.message : 'Falha ao desconectar conta.');
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleMigrateGuest = useCallback(
+    async (strategy: 'merge' | 'keep_remote_only') => {
+      if (!authUser) return;
+      setSyncBusy(true);
+      try {
+        const res = await migrateGuestDataToAccount(authUser.id, strategy);
+        setGuestMigration(null);
+        await refreshAllData();
+        setToast(
+          strategy === 'merge'
+            ? `${res.migratedCount} registro(s) locais mesclados com sua conta.`
+            : 'Mantendo os dados da conta na nuvem.',
+        );
+        if (isOnline) {
+          await performSync();
+        }
+      } catch (e) {
+        setSyncStatusOverride('error');
+        setSyncMessage(e instanceof Error ? e.message : 'Erro ao migrar dados locais.');
+      } finally {
+        setSyncBusy(false);
+      }
+    },
+    [authUser, isOnline, performSync, refreshAllData],
+  );
+
+  const deleteAccount = useCallback(async () => {
+    if (!authUser || !supabase) return;
+    setSyncBusy(true);
+    try {
+      const { error } = await supabase.functions.invoke('delete-account', { body: { confirm: true } });
+      if (error) throw error;
+      await deleteScopeRecords(authUser.id);
+      await supabase.auth.signOut();
+      setAuthUser(null);
+      setSyncStatusOverride('idle');
+      setToast('Conta e registros sincronizados excluídos.');
+    } catch (e) {
+      setSyncStatusOverride('error');
+      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível excluir a conta.');
+    } finally {
+      setSyncBusy(false);
+    }
+  }, [authUser]);
+
+  // ============================================================================
+  // RF03 — Multi-Year Academic Plan CRUD
+  // ============================================================================
+  const handleActivatePlan = useCallback(
+    async (planId: string) => {
+      setSelectedDiscipline(null);
+      await updatePrefs({ activePlanId: planId });
+      const target = plans.find(p => p.id === planId);
+      if (target) setToast(`Plano ativo alterado para ${target.title} (${target.year}).`);
+    },
+    [plans, updatePrefs],
+  );
+
+  const handleCreatePlan = useCallback(
+    async (input: CreateOrDuplicatePlanInput) => {
+      const now = new Date().toISOString();
+      if (input.mode === 'empty') {
+        const newPlan: AcademicPlanRecord = {
+          id: generateUuid(),
+          scope,
+          year: input.year,
+          title: input.title,
+          description: input.description,
+          startDate: input.startDate,
+          endDate: input.endDate,
+          weeklyHoursGoal: input.weeklyHoursGoal,
+          weeklyLessonsGoal: input.weeklyLessonsGoal,
+          origin: 'empty',
+          sourcePlanId: null,
+          status: 'active',
+          includeOfficialDevotionals: input.copyDevotionals,
+          createdAt: now,
+          updatedAt: now,
+          version: 1,
+          deletedAt: null,
+        };
+        await db.academicPlans.put(newPlan);
+        await enqueueSyncOutbox(scope, 'academic_plan', newPlan.id, 'upsert');
+        await updatePrefs({ activePlanId: newPlan.id });
+        await refreshAllData();
+        setToast(`Plano "${newPlan.title}" criado e ativado!`);
+        scheduleAutoSync();
+        return;
+      }
+
+      // Template official or duplicate existing plan (NEVER copies progress, grades, or sessions!)
+      const sourceId =
+        input.mode === 'template_official'
+          ? OFFICIAL_PLAN_2027_ID
+          : input.sourcePlanId || OFFICIAL_PLAN_2027_ID;
+      const sourcePlan = plans.find(p => p.id === sourceId) ?? createOfficial2027Plan(scope);
+      const sourceSubjects = allSubjects.filter(s => !s.deletedAt && s.academicPlanId === sourceId);
+      const sourceCrossRefs = subjectBooks.filter(sb => !sb.deletedAt && sb.academicPlanId === sourceId);
+
+      // Build source lessons list (including official 2027 if duplicating from official_2027)
+      let sourceLessonList: CustomLessonRecord[] = customLessons.filter(
+        l => !l.deletedAt && !l.archived && l.academicPlanId === sourceId,
+      );
+      if (sourcePlan.origin === 'official_2027' && input.copyLessons) {
+        const officialConverted: CustomLessonRecord[] = officialLessons.map(l => {
+          const disc = String(l['Matéria'] ?? '');
+          const matchedSubj = sourceSubjects.find(
+            s => s.officialDisciplineKey === disc || matchesDiscipline(disc, s.name),
+          );
+          return {
+            id: l.id,
+            scope,
+            academicPlanId: sourceId,
+            subjectId: matchedSubj?.id ?? sourceSubjects[0]?.id ?? '',
+            disciplineName: matchedSubj?.name ?? disc,
+            title: String(l['Tópico'] ?? ''),
+            date: l.date,
+            timeSlot: String(l['Horário'] ?? '19:30–21:00'),
+            durationMinutes: 90,
+            lessonType: String(l['Tipo'] ?? 'Aula') === 'Revisão' ? 'Revisão' : 'Aula',
+            description: '',
+            objectives: '',
+            scriptureRef: String(l['Texto bíblico-base'] ?? ''),
+            linkedBookIds: [],
+            prescribedReading: String(l['Leitura prescrita (índice / seção)'] ?? ''),
+            activities: String(l['Roteiro da aula (90 min)'] ?? ''),
+            exercises: String(l['Exercício de treinamento baseado na leitura'] ?? ''),
+            guidingQuestion: String(l['Pergunta-guia'] ?? ''),
+            archived: false,
+            origin: 'official_copy',
+            createdAt: now,
+            updatedAt: now,
+            version: 1,
+            deletedAt: null,
+          };
+        });
+        sourceLessonList = [...officialConverted, ...sourceLessonList];
+      }
+
+      let sourceAssignmentList: CustomAssignmentRecord[] = customAssignments.filter(
+        a => !a.deletedAt && !a.archived && a.academicPlanId === sourceId,
+      );
+      if (sourcePlan.origin === 'official_2027' && input.copyAssignments) {
+        const officialAssignConverted: CustomAssignmentRecord[] = officialAssignments.map(a => {
+          const disc = String(a['Matéria'] ?? '');
+          const matchedSubj = sourceSubjects.find(
+            s => s.officialDisciplineKey === disc || matchesDiscipline(disc, s.name),
+          );
+          return {
+            id: a.id,
+            scope,
+            academicPlanId: sourceId,
+            subjectId: matchedSubj?.id ?? sourceSubjects[0]?.id ?? '',
+            disciplineName: matchedSubj?.name ?? disc,
+            title: String(a['Entrega ou avaliação'] ?? ''),
+            date: a.date,
+            weight: String(a['Modelo (aba Modelos)'] ?? ''),
+            description: String(a['Critério'] ?? ''),
+            archived: false,
+            createdAt: now,
+            updatedAt: now,
+            version: 1,
+            deletedAt: null,
+          };
+        });
+        sourceAssignmentList = [...officialAssignConverted, ...sourceAssignmentList];
+      }
+
+      // Also include official books mapped to official subjects when copying bibliography from official_2027
+      let effectiveSourceCrossRefs = sourceCrossRefs;
+      if (sourcePlan.origin === 'official_2027' && input.copyBibliography) {
+        const officialRefs: SubjectBookCrossRef[] = [];
+        for (const s of sourceSubjects) {
+          if (!s.officialDisciplineKey) continue;
+          const matched = officialBooks.filter(b =>
+            matchesDiscipline(String(b['Matéria'] ?? ''), s.officialDisciplineKey!),
+          );
+          matched.forEach((b, idx) => {
+            officialRefs.push({
+              id: `seed-ref-${s.id}-${b.id}`,
+              scope,
+              academicPlanId: sourceId,
+              subjectId: s.id,
+              bookId: b.id,
+              readingOrder: idx + 1,
+              priority: 'media',
+              readingType: 'obrigatoria',
+              prescribedChapters: '',
+              prescribedPages: '',
+              dueDate: '',
+              academicNotes: String(b['Uso no plano'] ?? ''),
+              readingGoal: '',
+              prescribedCompleted: false,
+              prescribedProgressPercent: 0,
+              createdAt: now,
+              updatedAt: now,
+              version: 1,
+              deletedAt: null,
+            });
+          });
+        }
+        effectiveSourceCrossRefs = [...officialRefs, ...sourceCrossRefs];
+      }
+
+      const bundle = buildDuplicatedPlanBundle({
+        scope,
+        sourcePlanId: sourcePlan.id,
+        sourceSubjects,
+        sourceSubjectBooks: effectiveSourceCrossRefs,
+        sourceLessons: sourceLessonList,
+        sourceAssignments: sourceAssignmentList,
+        year: input.year,
+        title: input.title,
+        description: input.description,
+        startDate: input.startDate,
+        endDate: input.endDate,
+        weeklyHoursGoal: input.weeklyHoursGoal,
+        weeklyLessonsGoal: input.weeklyLessonsGoal,
+        origin: input.mode === 'template_official' ? 'template_official' : 'duplicated',
+        copySubjects: input.copySubjects,
+        copyBibliography: input.copyBibliography,
+        copyLessons: input.copyLessons,
+        copyAssignments: input.copyAssignments,
+        copyDevotionals: input.copyDevotionals,
+        copyGoals: input.copyGoals,
+        dateStrategy: input.dateStrategy,
+      });
+
+      await db.transaction(
+        'rw',
+        [db.academicPlans, db.subjects, db.subjectBooks, db.customLessons, db.customAssignments],
+        async () => {
+          await db.academicPlans.put(bundle.plan);
+          if (bundle.subjects.length > 0) await db.subjects.bulkPut(bundle.subjects);
+          if (bundle.subjectBooks.length > 0) await db.subjectBooks.bulkPut(bundle.subjectBooks);
+          if (bundle.lessons.length > 0) await db.customLessons.bulkPut(bundle.lessons);
+          if (bundle.assignments.length > 0) await db.customAssignments.bulkPut(bundle.assignments);
+        },
+      );
+
+      await enqueueSyncOutbox(scope, 'academic_plan', bundle.plan.id, 'upsert');
+      for (const s of bundle.subjects) await enqueueSyncOutbox(scope, 'subject', s.id, 'upsert');
+      for (const sb of bundle.subjectBooks) await enqueueSyncOutbox(scope, 'subject_book', sb.id, 'upsert');
+      for (const l of bundle.lessons) await enqueueSyncOutbox(scope, 'custom_lesson', l.id, 'upsert');
+      for (const a of bundle.assignments) await enqueueSyncOutbox(scope, 'custom_assignment', a.id, 'upsert');
+
+      await updatePrefs({ activePlanId: bundle.plan.id });
+      await refreshAllData();
+      setToast(`Plano "${bundle.plan.title}" criado com progresso zerado e ativado!`);
+      scheduleAutoSync();
+    },
+    [
+      scope,
+      plans,
+      allSubjects,
+      subjectBooks,
+      customLessons,
+      customAssignments,
+      updatePrefs,
+      refreshAllData,
+      scheduleAutoSync,
+    ],
+  );
+
+  const handleUpdatePlan = useCallback(
+    async (planId: string, patch: Partial<AcademicPlanRecord>) => {
+      const existing = await db.academicPlans.get(planId);
+      if (!existing) return;
+      const updated: AcademicPlanRecord = {
+        ...existing,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+        version: (existing.version ?? 1) + 1,
+      };
+      await db.academicPlans.put(updated);
+      await enqueueSyncOutbox(scope, 'academic_plan', planId, 'upsert');
+      await refreshAllData();
+      setToast('Plano acadêmico atualizado.');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleToggleArchivePlan = useCallback(
+    async (planId: string) => {
+      const existing = await db.academicPlans.get(planId);
+      if (!existing) return;
+      const nextStatus = existing.status === 'archived' ? 'active' : 'archived';
+      await handleUpdatePlan(planId, { status: nextStatus });
+      if (nextStatus === 'archived' && activePlan.id === planId) {
+        await updatePrefs({ activePlanId: OFFICIAL_PLAN_2027_ID });
+      }
+    },
+    [activePlan.id, handleUpdatePlan, updatePrefs],
+  );
+
+  const handleDeletePlan = useCallback(
+    async (planId: string) => {
+      if (planId === OFFICIAL_PLAN_2027_ID) return;
+      const existing = await db.academicPlans.get(planId);
+      if (!existing) return;
+      const now = new Date().toISOString();
+      await db.academicPlans.put({
+        ...existing,
+        deletedAt: now,
+        updatedAt: now,
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'academic_plan', planId, 'delete');
+      if (activePlan.id === planId) {
+        await updatePrefs({ activePlanId: OFFICIAL_PLAN_2027_ID });
+      }
+      await refreshAllData();
+      setToast('Plano acadêmico excluído.');
+      scheduleAutoSync();
+    },
+    [activePlan.id, scope, updatePrefs, refreshAllData, scheduleAutoSync],
+  );
+
+  // ============================================================================
+  // RF04 — Customizable Subjects CRUD
+  // ============================================================================
+  const handleCreateSubject = useCallback(
+    async (values: SubjectFormValues): Promise<string> => {
+      const now = new Date().toISOString();
+      const id = generateUuid();
+      const targetPlanId = values.academicPlanId || activePlan.id;
+      const maxOrder = allSubjects
+        .filter(s => s.academicPlanId === targetPlanId && !s.deletedAt)
+        .reduce((acc, s) => Math.max(acc, s.sortOrder), 0);
+
+      const created: SubjectRecord = {
+        id,
+        scope,
+        academicPlanId: targetPlanId,
+        name: values.name,
+        description: values.description,
+        knowledgeArea: values.knowledgeArea,
+        plannedHours: values.plannedHours,
+        learningObjectives: values.learningObjectives,
+        color: values.color,
+        iconKey: values.iconKey,
+        sortOrder: maxOrder + 1,
+        origin: 'custom',
+        officialDisciplineKey: null,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        deletedAt: null,
+      };
+      await db.subjects.put(created);
+      await enqueueSyncOutbox(scope, 'subject', id, 'upsert');
+      await refreshAllData();
+      setToast(`Disciplina "${values.name}" criada.`);
+      scheduleAutoSync();
+      return id;
+    },
+    [activePlan.id, allSubjects, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleUpdateSubject = useCallback(
+    async (subjectId: string, values: SubjectFormValues) => {
+      const existing = await db.subjects.get(subjectId);
+      if (!existing) return;
+      await db.subjects.put({
+        ...existing,
+        name: values.name,
+        description: values.description,
+        knowledgeArea: values.knowledgeArea,
+        plannedHours: values.plannedHours,
+        learningObjectives: values.learningObjectives,
+        color: values.color,
+        iconKey: values.iconKey,
+        updatedAt: new Date().toISOString(),
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'subject', subjectId, 'upsert');
+      await refreshAllData();
+      setToast('Disciplina atualizada.');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleReorderSubject = useCallback(
+    async (subjectId: string, direction: 'up' | 'down') => {
+      const sorted = [...planSubjects].filter(s => !s.deletedAt).sort((a, b) => a.sortOrder - b.sortOrder);
+      const idx = sorted.findIndex(s => s.id === subjectId);
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return;
+      const a = sorted[idx];
+      const b = sorted[swapIdx];
+      const now = new Date().toISOString();
+      await db.subjects.bulkPut([
+        { ...a, sortOrder: b.sortOrder, updatedAt: now, version: (a.version ?? 1) + 1 },
+        { ...b, sortOrder: a.sortOrder, updatedAt: now, version: (b.version ?? 1) + 1 },
+      ]);
+      await enqueueSyncOutbox(scope, 'subject', a.id, 'upsert');
+      await enqueueSyncOutbox(scope, 'subject', b.id, 'upsert');
+      await refreshAllData();
+      scheduleAutoSync();
+    },
+    [planSubjects, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleToggleArchiveSubject = useCallback(
+    async (subjectId: string) => {
+      const existing = await db.subjects.get(subjectId);
+      if (!existing) return;
+      const nextStatus = existing.status === 'archived' ? 'active' : 'archived';
+      await db.subjects.put({
+        ...existing,
+        status: nextStatus,
+        updatedAt: new Date().toISOString(),
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'subject', subjectId, 'upsert');
+      await refreshAllData();
+      setToast(nextStatus === 'archived' ? 'Disciplina arquivada.' : 'Disciplina reativada.');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleDeleteSubject = useCallback(
+    async (subjectId: string) => {
+      const existing = await db.subjects.get(subjectId);
+      if (!existing) return;
+      const now = new Date().toISOString();
+      await db.subjects.put({
+        ...existing,
+        deletedAt: now,
+        updatedAt: now,
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'subject', subjectId, 'delete');
+      // Soft-delete M:N links only (NEVER deletes books from the library!)
+      const linked = subjectBooks.filter(sb => sb.subjectId === subjectId && !sb.deletedAt);
+      for (const ref of linked) {
+        await db.subjectBooks.put({
+          ...ref,
+          deletedAt: now,
+          updatedAt: now,
+          version: (ref.version ?? 1) + 1,
+        });
+        await enqueueSyncOutbox(scope, 'subject_book', ref.id, 'delete');
+      }
+      if (selectedDiscipline === subjectId || selectedDiscipline === existing.name) {
+        setSelectedDiscipline(null);
+      }
+      await refreshAllData();
+      setToast('Disciplina excluída. Os livros permanecem preservados na biblioteca.');
+      scheduleAutoSync();
+    },
+    [subjectBooks, selectedDiscipline, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  // ============================================================================
+  // RF05 & RF06 — Dynamic Library CRUD & M:N Subject-Book Associations
+  // ============================================================================
+  const handleLinkBookToSubject = useCallback(
+    async (
+      subjectId: string,
+      bookId: string,
+      config: {
+        readingType: SubjectBookReadingType;
+        priority: SubjectBookPriority;
+        prescribedChapters: string;
+        prescribedPages: string;
+        dueDate: string;
+        readingGoal: string;
+      },
+    ) => {
+      const subj = allSubjects.find(s => s.id === subjectId);
+      const targetPlanId = subj?.academicPlanId ?? activePlan.id;
+      const existing = subjectBooks.find(
+        sb => !sb.deletedAt && sb.subjectId === subjectId && sb.bookId === bookId,
+      );
+      if (existing) {
+        setToast('Este livro já está associado a esta disciplina.');
+        return;
+      }
+      const now = new Date().toISOString();
+      const id = generateUuid();
+      const currentCount = subjectBooks.filter(sb => !sb.deletedAt && sb.subjectId === subjectId).length;
+      const crossRef: SubjectBookCrossRef = {
+        id,
+        scope,
+        academicPlanId: targetPlanId,
+        subjectId,
+        bookId,
+        readingOrder: currentCount + 1,
+        priority: config.priority,
+        readingType: config.readingType,
+        prescribedChapters: config.prescribedChapters,
+        prescribedPages: config.prescribedPages,
+        dueDate: config.dueDate,
+        academicNotes: '',
+        readingGoal: config.readingGoal,
+        prescribedCompleted: false,
+        prescribedProgressPercent: 0,
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        deletedAt: null,
+      };
+      await db.subjectBooks.put(crossRef);
+      await enqueueSyncOutbox(scope, 'subject_book', id, 'upsert');
+      await refreshAllData();
+      setToast('Livro associado à disciplina.');
+      scheduleAutoSync();
+    },
+    [activePlan.id, allSubjects, subjectBooks, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleUnlinkBookFromSubject = useCallback(
+    async (crossRefId: string) => {
+      const existing = await db.subjectBooks.get(crossRefId);
+      if (!existing) return;
+      const now = new Date().toISOString();
+      await db.subjectBooks.put({
+        ...existing,
+        deletedAt: now,
+        updatedAt: now,
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'subject_book', crossRefId, 'delete');
+      await refreshAllData();
+      setToast('Livro desvinculado da disciplina (preservado na biblioteca).');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleUpdateReadingPlan = useCallback(
+    async (crossRefId: string, values: ReadingPlanFormValues) => {
+      const existing = await db.subjectBooks.get(crossRefId);
+      if (!existing) return;
+      await db.subjectBooks.put({
+        ...existing,
+        readingOrder: values.readingOrder,
+        priority: values.priority,
+        readingType: values.readingType,
+        prescribedChapters: values.prescribedChapters,
+        prescribedPages: values.prescribedPages,
+        dueDate: values.dueDate,
+        academicNotes: values.academicNotes,
+        readingGoal: values.readingGoal,
+        prescribedCompleted: values.prescribedCompleted,
+        prescribedProgressPercent: values.prescribedProgressPercent,
+        updatedAt: new Date().toISOString(),
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'subject_book', crossRefId, 'upsert');
+      await refreshAllData();
+      setToast('Planejamento de leitura atualizado.');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleCreateBook = useCallback(
+    async (values: BookFormSubmitValues): Promise<string> => {
+      const now = new Date().toISOString();
+      const id = generateUuid();
+      const newBook: BookRecord = {
+        id,
+        scope,
+        title: values.title,
+        author: values.author,
+        publisher: values.publisher,
+        edition: values.edition,
+        publicationYear: values.publicationYear,
+        isbn: values.isbn,
+        totalPages: values.totalPages,
+        language: values.language,
+        category: values.category,
+        description: values.description,
+        coverUrl: values.coverUrl,
+        referenceUrl: values.referenceUrl,
+        notes: values.notes,
+        chapters: values.chapters,
+        readingStatus: 'Não iniciado',
+        pagesRead: null,
+        chaptersCompleted: 0,
+        startedAt: null,
+        completedAt: null,
+        readingHistory: [],
+        favorite: false,
+        archived: false,
+        origin: 'custom',
+        officialBookId: null,
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        deletedAt: null,
+      };
+      await db.customBooks.put(newBook);
+      await enqueueSyncOutbox(scope, 'book', id, 'upsert');
+
+      if (values.associateSubjectId) {
+        const subj = allSubjects.find(s => s.id === values.associateSubjectId);
+        const refId = generateUuid();
+        await db.subjectBooks.put({
+          id: refId,
+          scope,
+          academicPlanId: subj?.academicPlanId ?? activePlan.id,
+          subjectId: values.associateSubjectId,
+          bookId: id,
+          readingOrder: 1,
+          priority: 'media',
+          readingType: 'obrigatoria',
+          prescribedChapters: '',
+          prescribedPages: '',
+          dueDate: '',
+          academicNotes: '',
+          readingGoal: '',
+          prescribedCompleted: false,
+          prescribedProgressPercent: 0,
+          createdAt: now,
+          updatedAt: now,
+          version: 1,
+          deletedAt: null,
+        });
+        await enqueueSyncOutbox(scope, 'subject_book', refId, 'upsert');
+      }
+
+      await refreshAllData();
+      setToast(`Livro "${values.title}" adicionado à biblioteca.`);
+      scheduleAutoSync();
+      return id;
+    },
+    [activePlan.id, allSubjects, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleCreateBookAndLink = useCallback(
+    async (subjectId: string, values: BookFormSubmitValues) => {
+      await handleCreateBook({ ...values, associateSubjectId: subjectId });
+    },
+    [handleCreateBook],
+  );
+
+  const handleUpdateBook = useCallback(
+    async (book: UnifiedBookItem, values: BookFormSubmitValues) => {
+      const now = new Date().toISOString();
+      const existing = book.isOfficial
+        ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
+        : await db.customBooks.get(book.id);
+
+      const recordId = existing?.id ?? (book.isOfficial ? `ov-${scope}-${book.id}` : book.id);
+      const updated: BookRecord = {
+        id: recordId,
+        scope,
+        title: values.title,
+        author: values.author,
+        publisher: values.publisher,
+        edition: values.edition,
+        publicationYear: values.publicationYear,
+        isbn: values.isbn,
+        totalPages: values.totalPages,
+        language: values.language,
+        category: values.category,
+        description: values.description,
+        coverUrl: values.coverUrl,
+        referenceUrl: values.referenceUrl,
+        notes: values.notes,
+        chapters: values.chapters,
+        readingStatus: existing?.readingStatus ?? book.readingStatus,
+        pagesRead: existing?.pagesRead ?? book.pagesRead,
+        chaptersCompleted: existing?.chaptersCompleted ?? book.chaptersCompleted,
+        startedAt: existing?.startedAt ?? book.startedAt,
+        completedAt: existing?.completedAt ?? book.completedAt,
+        readingHistory: existing?.readingHistory ?? book.readingHistory,
+        favorite: existing?.favorite ?? book.favorite,
+        archived: existing?.archived ?? book.archived,
+        origin: book.isOfficial ? 'official_override' : 'custom',
+        officialBookId: book.isOfficial ? book.id : null,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        version: (existing?.version ?? 0) + 1,
+        deletedAt: null,
+      };
+      await db.customBooks.put(updated);
+      await enqueueSyncOutbox(scope, 'book', recordId, 'upsert');
+      await refreshAllData();
+      setToast('Dados do livro atualizados.');
+      scheduleAutoSync();
+    },
+    [customBooks, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleUpdateBookProgress = useCallback(
+    async (
+      book: UnifiedBookItem,
+      patch: {
+        readingStatus: BookReadingStatus;
+        pagesRead: number | null;
+        chaptersCompleted: number;
+        note?: string;
+      },
+    ) => {
+      const now = new Date().toISOString();
+      const existing = book.isOfficial
+        ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
+        : await db.customBooks.get(book.id);
+      const recordId = existing?.id ?? (book.isOfficial ? `ov-${scope}-${book.id}` : book.id);
+
+      const historyEntry = {
+        date: todayISO(),
+        pagesRead: patch.pagesRead,
+        chaptersCompleted: patch.chaptersCompleted,
+        note: patch.note?.trim() || `Status: ${patch.readingStatus}`,
+      };
+
+      const nextRecord: BookRecord = {
+        id: recordId,
+        scope,
+        title: existing?.title ?? book.title,
+        author: existing?.author ?? book.author,
+        publisher: existing?.publisher ?? book.publisher,
+        edition: existing?.edition ?? book.edition,
+        publicationYear: existing?.publicationYear ?? book.publicationYear,
+        isbn: existing?.isbn ?? book.isbn,
+        totalPages: existing?.totalPages ?? book.totalPages,
+        language: existing?.language ?? book.language,
+        category: existing?.category ?? book.category,
+        description: existing?.description ?? book.description,
+        coverUrl: existing?.coverUrl ?? book.coverUrl,
+        referenceUrl: existing?.referenceUrl ?? book.referenceUrl,
+        notes: existing?.notes ?? book.notes,
+        chapters: existing?.chapters ?? book.chapters,
+        readingStatus: patch.readingStatus,
+        pagesRead: patch.pagesRead,
+        chaptersCompleted: patch.chaptersCompleted,
+        startedAt:
+          existing?.startedAt ??
+          (patch.readingStatus === 'Em andamento' || patch.readingStatus === 'Concluído' ? todayISO() : null),
+        completedAt: patch.readingStatus === 'Concluído' ? todayISO() : null,
+        readingHistory: [historyEntry, ...(existing?.readingHistory ?? book.readingHistory)].slice(0, 30),
+        favorite: existing?.favorite ?? book.favorite,
+        archived: existing?.archived ?? book.archived,
+        origin: book.isOfficial ? 'official_override' : 'custom',
+        officialBookId: book.isOfficial ? book.id : null,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        version: (existing?.version ?? 0) + 1,
+        deletedAt: null,
+      };
+      await db.customBooks.put(nextRecord);
+      await enqueueSyncOutbox(scope, 'book', recordId, 'upsert');
+      // Also mirror status into records for analytics consistency
+      await saveRecord(
+        'book',
+        book.id,
+        {
+          status: patch.readingStatus,
+          progressPercent:
+            patch.readingStatus === 'Concluído'
+              ? 100
+              : patch.pagesRead !== null && book.totalPages
+                ? Math.min(100, Math.round((patch.pagesRead / book.totalPages) * 100))
+                : undefined,
+        },
+        scope,
+        OFFICIAL_PLAN_2027_ID,
+      );
+      await refreshAllData();
+      setToast('Progresso de leitura registrado.');
+      scheduleAutoSync();
+    },
+    [customBooks, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleToggleFavoriteBook = useCallback(
+    async (book: UnifiedBookItem) => {
+      const key = favoriteKey('book', book.id, scope);
+      const existingFav = await db.favorites.get(key);
+      if (existingFav) {
+        await db.favorites.delete(key);
+      } else {
+        await db.favorites.put({
+          key,
+          scope,
+          kind: 'book',
+          targetId: book.id,
+          title: book.title,
+          subtitle: `${book.author} · ${book.disciplineLabel}`,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      const existingCustom = book.isOfficial
+        ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
+        : await db.customBooks.get(book.id);
+      if (existingCustom) {
+        await db.customBooks.put({
+          ...existingCustom,
+          favorite: !book.favorite,
+          updatedAt: new Date().toISOString(),
+          version: (existingCustom.version ?? 1) + 1,
+        });
+        await enqueueSyncOutbox(scope, 'book', existingCustom.id, 'upsert');
+      }
+      await refreshAllData();
+      setToast(book.favorite ? 'Removido dos favoritos.' : 'Livro favoritado.');
+      scheduleAutoSync();
+    },
+    [customBooks, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleToggleArchiveBook = useCallback(
+    async (book: UnifiedBookItem) => {
+      const now = new Date().toISOString();
+      const existing = book.isOfficial
+        ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
+        : await db.customBooks.get(book.id);
+      const recordId = existing?.id ?? (book.isOfficial ? `ov-${scope}-${book.id}` : book.id);
+      await db.customBooks.put({
+        id: recordId,
+        scope,
+        title: existing?.title ?? book.title,
+        author: existing?.author ?? book.author,
+        publisher: existing?.publisher ?? book.publisher,
+        edition: existing?.edition ?? book.edition,
+        publicationYear: existing?.publicationYear ?? book.publicationYear,
+        isbn: existing?.isbn ?? book.isbn,
+        totalPages: existing?.totalPages ?? book.totalPages,
+        language: existing?.language ?? book.language,
+        category: existing?.category ?? book.category,
+        description: existing?.description ?? book.description,
+        coverUrl: existing?.coverUrl ?? book.coverUrl,
+        referenceUrl: existing?.referenceUrl ?? book.referenceUrl,
+        notes: existing?.notes ?? book.notes,
+        chapters: existing?.chapters ?? book.chapters,
+        readingStatus: existing?.readingStatus ?? book.readingStatus,
+        pagesRead: existing?.pagesRead ?? book.pagesRead,
+        chaptersCompleted: existing?.chaptersCompleted ?? book.chaptersCompleted,
+        startedAt: existing?.startedAt ?? book.startedAt,
+        completedAt: existing?.completedAt ?? book.completedAt,
+        readingHistory: existing?.readingHistory ?? book.readingHistory,
+        favorite: existing?.favorite ?? book.favorite,
+        archived: !book.archived,
+        origin: book.isOfficial ? 'official_override' : 'custom',
+        officialBookId: book.isOfficial ? book.id : null,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        version: (existing?.version ?? 0) + 1,
+        deletedAt: null,
+      });
+      await enqueueSyncOutbox(scope, 'book', recordId, 'upsert');
+      await refreshAllData();
+      setToast(book.archived ? 'Livro restaurado.' : 'Livro arquivado.');
+      scheduleAutoSync();
+    },
+    [customBooks, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleDeleteCustomBook = useCallback(
+    async (bookId: string) => {
+      const existing = await db.customBooks.get(bookId);
+      if (!existing || existing.origin !== 'custom') return;
+      const now = new Date().toISOString();
+      await db.customBooks.put({
+        ...existing,
+        deletedAt: now,
+        updatedAt: now,
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'book', bookId, 'delete');
+      for (const ref of subjectBooks.filter(sb => sb.bookId === bookId && !sb.deletedAt)) {
+        await db.subjectBooks.put({
+          ...ref,
+          deletedAt: now,
+          updatedAt: now,
+          version: (ref.version ?? 1) + 1,
+        });
+        await enqueueSyncOutbox(scope, 'subject_book', ref.id, 'delete');
+      }
+      await refreshAllData();
+      setToast('Livro pessoal excluído.');
+      scheduleAutoSync();
+    },
+    [subjectBooks, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleToggleBookSubjectLink = useCallback(
+    async (bookId: string, subjectId: string, academicPlanId: string) => {
+      const existing = subjectBooks.find(
+        sb => !sb.deletedAt && sb.bookId === bookId && sb.subjectId === subjectId,
+      );
+      if (existing) {
+        await handleUnlinkBookFromSubject(existing.id);
+      } else {
+        const now = new Date().toISOString();
+        const id = generateUuid();
+        await db.subjectBooks.put({
+          id,
+          scope,
+          academicPlanId,
+          subjectId,
+          bookId,
+          readingOrder: 1,
+          priority: 'media',
+          readingType: 'obrigatoria',
+          prescribedChapters: '',
+          prescribedPages: '',
+          dueDate: '',
+          academicNotes: '',
+          readingGoal: '',
+          prescribedCompleted: false,
+          prescribedProgressPercent: 0,
+          createdAt: now,
+          updatedAt: now,
+          version: 1,
+          deletedAt: null,
+        });
+        await enqueueSyncOutbox(scope, 'subject_book', id, 'upsert');
+        await refreshAllData();
+        setToast('Associação livro ↔ disciplina atualizada.');
+        scheduleAutoSync();
+      }
+    },
+    [subjectBooks, handleUnlinkBookFromSubject, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  // ============================================================================
+  // RF07 — Dynamic Academic Planning (Custom Lessons & Assignments)
+  // ============================================================================
+  const handleCreateCustomLesson = useCallback(
+    async (values: CustomLessonFormValues) => {
+      const subj = allSubjects.find(s => s.id === values.subjectId);
+      const now = new Date().toISOString();
+      const id = generateUuid();
+      const lessonRec: CustomLessonRecord = {
+        id,
+        scope,
+        academicPlanId: subj?.academicPlanId ?? activePlan.id,
+        subjectId: values.subjectId,
+        disciplineName: subj?.name ?? 'Geral',
+        title: values.title,
+        date: values.date,
+        timeSlot: values.timeSlot,
+        durationMinutes: values.durationMinutes,
+        lessonType: values.lessonType,
+        description: values.description,
+        objectives: values.objectives,
+        scriptureRef: values.scriptureRef,
+        linkedBookIds: values.linkedBookIds,
+        prescribedReading: values.prescribedReading,
+        activities: values.activities,
+        exercises: values.exercises,
+        guidingQuestion: values.guidingQuestion,
+        archived: false,
+        origin: 'custom',
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        deletedAt: null,
+      };
+      await db.customLessons.put(lessonRec);
+      await enqueueSyncOutbox(scope, 'custom_lesson', id, 'upsert');
+      await refreshAllData();
+      setToast(`Aula "${values.title}" criada.`);
+      scheduleAutoSync();
+    },
+    [activePlan.id, allSubjects, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleUpdateCustomLesson = useCallback(
+    async (lessonId: string, values: CustomLessonFormValues) => {
+      const existing = await db.customLessons.get(lessonId);
+      if (!existing) return;
+      const subj = allSubjects.find(s => s.id === values.subjectId);
+      await db.customLessons.put({
+        ...existing,
+        subjectId: values.subjectId,
+        disciplineName: subj?.name ?? existing.disciplineName,
+        title: values.title,
+        date: values.date,
+        timeSlot: values.timeSlot,
+        durationMinutes: values.durationMinutes,
+        lessonType: values.lessonType,
+        description: values.description,
+        objectives: values.objectives,
+        scriptureRef: values.scriptureRef,
+        linkedBookIds: values.linkedBookIds,
+        prescribedReading: values.prescribedReading,
+        activities: values.activities,
+        exercises: values.exercises,
+        guidingQuestion: values.guidingQuestion,
+        updatedAt: new Date().toISOString(),
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'custom_lesson', lessonId, 'upsert');
+      await refreshAllData();
+      setToast('Aula atualizada.');
+      scheduleAutoSync();
+    },
+    [allSubjects, scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleDuplicateCustomLesson = useCallback(
+    async (lesson: CustomLessonRecord) => {
+      const now = new Date().toISOString();
+      const id = generateUuid();
+      await db.customLessons.put({
+        ...lesson,
+        id,
+        title: `${lesson.title} (cópia)`,
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        deletedAt: null,
+      });
+      await enqueueSyncOutbox(scope, 'custom_lesson', id, 'upsert');
+      await refreshAllData();
+      setToast('Aula duplicada.');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleArchiveCustomLesson = useCallback(
+    async (lessonId: string) => {
+      const existing = await db.customLessons.get(lessonId);
+      if (!existing) return;
+      await db.customLessons.put({
+        ...existing,
+        archived: true,
+        updatedAt: new Date().toISOString(),
+        version: (existing.version ?? 1) + 1,
+      });
+      await enqueueSyncOutbox(scope, 'custom_lesson', lessonId, 'upsert');
+      await refreshAllData();
+      setToast('Aula arquivada.');
+      scheduleAutoSync();
+    },
+    [scope, refreshAllData, scheduleAutoSync],
+  );
+
+  const handleCreateCustomAssignment = useCallback(
+    async (values: CustomAssignmentFormValues) => {
+      const subj = allSubjects.find(s => s.id === values.subjectId);
+      const now = new Date().toISOString();
+      const id = generateUuid();
+      await db.customAssignments.put({
+        id,
+        scope,
+        academicPlanId: subj?.academicPlanId ?? activePlan.id,
+        subjectId: values.subjectId,
+        disciplineName: subj?.name ?? 'Geral',
+        title: values.title,
+        date: values.date,
+        weight: values.weight,
+        description: values.description,
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        deletedAt: null,
+      });
+      await enqueueSyncOutbox(scope, 'custom_assignment', id, 'upsert');
+      await refreshAllData();
+      setToast(`Avaliação "${values.title}" criada.`);
+      scheduleAutoSync();
+    },
+    [activePlan.id, allSubjects, scope, refreshAllData, scheduleAutoSync],
   );
 
   // Toggle favorite
@@ -352,7 +1816,7 @@ export default function App() {
     [scope, refreshAllData],
   );
 
-  // Open Reading Mode
+  // Open Reading Mode (supports BOTH official 2027 lessons AND custom multi-year lessons!)
   const openReader = useCallback(
     (type: 'lesson' | 'devotional', id: string) => {
       setReaderTarget({ type, id });
@@ -364,29 +1828,38 @@ export default function App() {
   const readerItem: ReadingModeItem | null = useMemo(() => {
     if (!readerTarget) return null;
     if (readerTarget.type === 'lesson') {
-      const l = lessons.find(x => x.id === readerTarget.id);
+      const l = planLessons.find(x => x.id === readerTarget.id);
       if (!l) return null;
       const rec = records[`lesson:${l.id}`];
+      const linkedTitles = l.linkedBookIds
+        .map(bid => catalogBooks.find(b => b.id === bid)?.title)
+        .filter(Boolean)
+        .join('; ');
       return {
         type: 'lesson',
         id: l.id,
         dateLabel: formatDate(l.date),
-        eyebrow: `${String(l['Matéria'] ?? '')} · ${String(l['Tipo'] ?? 'Aula')}`,
-        title: String(l['Tópico'] ?? ''),
-        scripture: String(l['Texto bíblico-base'] ?? ''),
+        eyebrow: `${l.discipline} · ${l.type}`,
+        title: l.topic,
+        scripture: l.scripture,
         completed: rec?.payload.status === 'Sim',
         note: rec?.payload.note ?? '',
         sections: [
-          { label: 'Pergunta-guia', body: String(l['Pergunta-guia'] ?? '') },
-          { label: 'Leitura preparatória', body: String(l['Leitura preparatória (livros que você tem)'] ?? '') },
-          { label: 'Leitura prescrita no índice', body: String(l['Leitura prescrita (índice / seção)'] ?? '') },
-          { label: 'Exercício de treinamento', body: String(l['Exercício de treinamento baseado na leitura'] ?? '') },
-          { label: 'Roteiro da aula (90 min)', body: String(l['Roteiro da aula (90 min)'] ?? '') },
-          { label: 'Evidência de aprendizagem', body: String(l['Evidência de aprendizagem'] ?? '') },
+          { label: 'Pergunta-guia', body: l.guidingQuestion },
+          { label: 'Descrição / ementa', body: l.description },
+          { label: 'Objetivos de aprendizagem', body: l.objectives },
+          {
+            label: 'Leitura preparatória',
+            body: String(l.raw?.['Leitura preparatória (livros que você tem)'] ?? linkedTitles),
+          },
+          { label: 'Leitura prescrita', body: l.prescribedReading },
+          { label: 'Exercício de treinamento', body: l.exercises },
+          { label: 'Roteiro / atividades', body: l.activities },
+          { label: 'Evidência de aprendizagem', body: String(l.raw?.['Evidência de aprendizagem'] ?? '') },
         ],
       };
     }
-    const d = devotionals.find(x => x.id === readerTarget.id);
+    const d = planDevotionals.find(x => x.id === readerTarget.id);
     if (!d) return null;
     const rec = records[`devotional:${d.id}`];
     return {
@@ -403,11 +1876,11 @@ export default function App() {
         { label: 'Para meditar e orar', body: String(d['Para meditar e orar'] ?? '') },
       ],
     };
-  }, [readerTarget, records]);
+  }, [readerTarget, planLessons, planDevotionals, catalogBooks, records]);
 
   const readerIndexInfo = useMemo(() => {
     if (!readerTarget) return { hasPrev: false, hasNext: false, prevId: '', nextId: '' };
-    const list = readerTarget.type === 'lesson' ? lessons : devotionals;
+    const list = readerTarget.type === 'lesson' ? planLessons : planDevotionals;
     const idx = list.findIndex(x => x.id === readerTarget.id);
     return {
       hasPrev: idx > 0,
@@ -415,101 +1888,74 @@ export default function App() {
       prevId: idx > 0 ? list[idx - 1].id : '',
       nextId: idx >= 0 && idx < list.length - 1 ? list[idx + 1].id : '',
     };
-  }, [readerTarget]);
+  }, [readerTarget, planLessons, planDevotionals]);
 
-  // Global search results across lessons, devotionals, books, indexes, notes
+  // Global search across active plan lessons, devotionals, dynamic catalog books, and subjects
   const globalResults = useMemo(() => {
     const q = globalQuery.trim().toLowerCase();
     if (q.length < 2) return [];
     const out: Array<{ id: string; kind: string; title: string; subtitle: string; onSelect: () => void }> = [];
-    lessons.forEach(l => {
-      if (out.length < 18 && [l['Tópico'], l['Matéria'], l['Texto bíblico-base']].join(' ').toLowerCase().includes(q)) {
+    planSubjects.forEach(s => {
+      if (out.length < 6 && [s.name, s.knowledgeArea, s.description].join(' ').toLowerCase().includes(q)) {
         out.push({
-          id: l.id,
-          kind: 'Aula',
-          title: String(l['Tópico'] ?? ''),
-          subtitle: `${formatDate(l.date)} · ${String(l['Matéria'] ?? '')}`,
-          onSelect: () => { setGlobalSearchOpen(false); openReader('lesson', l.id); },
+          id: s.id,
+          kind: 'Disciplina',
+          title: s.name,
+          subtitle: `${activePlan.title} · ${s.knowledgeArea || 'Personalizada'}`,
+          onSelect: () => {
+            setGlobalSearchOpen(false);
+            setSelectedDiscipline(s.id);
+            setPage('disciplines');
+          },
         });
       }
     });
-    devotionals.forEach(d => {
+    planLessons.forEach(l => {
+      if (out.length < 18 && [l.topic, l.discipline, l.scripture].join(' ').toLowerCase().includes(q)) {
+        out.push({
+          id: l.id,
+          kind: 'Aula',
+          title: l.topic,
+          subtitle: `${formatDate(l.date)} · ${l.discipline}`,
+          onSelect: () => {
+            setGlobalSearchOpen(false);
+            openReader('lesson', l.id);
+          },
+        });
+      }
+    });
+    planDevotionals.forEach(d => {
       if (out.length < 22 && [d['Leitura bíblica anual (ordem canônica)'], d['Leitura devocional']].join(' ').toLowerCase().includes(q)) {
         out.push({
           id: d.id,
           kind: 'Devocional',
           title: String(d['Leitura bíblica anual (ordem canônica)'] ?? ''),
           subtitle: formatDate(d.date),
-          onSelect: () => { setGlobalSearchOpen(false); openReader('devotional', d.id); },
+          onSelect: () => {
+            setGlobalSearchOpen(false);
+            openReader('devotional', d.id);
+          },
         });
       }
     });
-    books.forEach(b => {
-      if (out.length < 26 && [b['Livro'], b['Autor(es)']].join(' ').toLowerCase().includes(q)) {
+    catalogBooks.forEach(b => {
+      if (out.length < 28 && [b.title, b.author, b.isbn].join(' ').toLowerCase().includes(q)) {
         out.push({
           id: b.id,
-          kind: 'Livro',
-          title: String(b['Livro'] ?? ''),
-          subtitle: String(b['Autor(es)'] ?? ''),
-          onSelect: () => { setGlobalSearchOpen(false); setPage('library'); },
+          kind: b.isOfficial ? 'Livro oficial' : 'Meu livro',
+          title: b.title,
+          subtitle: b.author,
+          onSelect: () => {
+            setGlobalSearchOpen(false);
+            setPage('library');
+          },
         });
       }
     });
     return out;
-  }, [globalQuery, openReader]);
+  }, [globalQuery, planSubjects, activePlan.title, planLessons, planDevotionals, catalogBooks, openReader]);
 
-  // Auth & Backup handlers
-  const authSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!supabase) return;
-    setBusy(true);
-    try {
-      const result =
-        authMode === 'signup'
-          ? await supabase.auth.signUp({ email: authEmail, password: authPassword })
-          : await supabase.auth.signInWithPassword({ email: authEmail, password: authPassword });
-      if (result.error) throw result.error;
-      setAuthPassword('');
-      if (result.data.session?.user) {
-        setUser({ id: result.data.session.user.id, email: result.data.session.user.email });
-        setToast('Sessão conectada.');
-      } else {
-        setSyncMessage('Cadastro enviado. Verifique seu e-mail para confirmar a conta.');
-      }
-    } catch (e) {
-      setSyncMessage(e instanceof Error ? e.message : 'Falha na autenticação.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const logout = async () => {
-    if (!supabase) return;
-    await supabase.auth.signOut();
-    setUser(null);
-    setSyncState('local');
-    setSyncMessage('Sessão encerrada. Seus dados locais permanecem preservados.');
-  };
-
-  const deleteAccount = async () => {
-    if (!user || !supabase) return;
-    setBusy(true);
-    try {
-      const { error } = await supabase.functions.invoke('delete-account', { body: { confirm: true } });
-      if (error) throw error;
-      await deleteScopeRecords(user.id);
-      await supabase.auth.signOut();
-      setUser(null);
-      setSyncState('local');
-      setToast('Conta e registros sincronizados excluídos.');
-    } catch (e) {
-      setSyncState('error');
-      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível excluir a conta.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  // Export & Backup handlers (now exporting v3 entities too!)
   const downloadBlob = (content: string, filename: string, mime: string) => {
     const url = URL.createObjectURL(new Blob([content], { type: mime }));
     const a = document.createElement('a');
@@ -523,12 +1969,18 @@ export default function App() {
     const allRecs = await allRecords(scope);
     const envelope = {
       format: 'plano-teologico-backup',
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
+      academicPlans: plans,
+      subjects: allSubjects,
+      customBooks,
+      subjectBooks,
+      customLessons,
+      customAssignments,
       records: allRecs,
       notes,
       journal,
-      studySessions,
+      studySessions: allStudySessions,
       flashcards,
       quizAttempts,
       favorites,
@@ -536,23 +1988,23 @@ export default function App() {
       preferences: prefs,
     };
     downloadBlob(JSON.stringify(envelope, null, 2), `plano-teologico-backup-${todayISO()}.json`, 'application/json');
-    setToast('Backup JSON exportado.');
+    setToast('Backup JSON completo (v3) exportado.');
   };
 
   const exportCsv = () => {
     const csv = formatCsvReport(
-      lessons.map(l => {
+      planLessons.map(l => {
         const rec = records[`lesson:${l.id}`];
         return {
           date: l.date,
-          discipline: String(l['Matéria'] ?? ''),
-          topic: String(l['Tópico'] ?? ''),
+          discipline: l.discipline,
+          topic: l.topic,
           status: rec?.payload.status ?? 'Não',
           readingStatus: rec?.payload.readingStatus ?? 'Não iniciado',
         };
       }),
     );
-    downloadBlob(csv, `plano-teologico-aulas-${todayISO()}.csv`, 'text/csv;charset=utf-8');
+    downloadBlob(csv, `plano-teologico-aulas-${activePlan.year}-${todayISO()}.csv`, 'text/csv;charset=utf-8');
     setToast('Planilha CSV exportada.');
   };
 
@@ -563,7 +2015,7 @@ export default function App() {
       notes,
       exportedAtIso: todayISO(),
     });
-    downloadBlob(md, `plano-teologico-relatorio-${todayISO()}.md`, 'text/markdown;charset=utf-8');
+    downloadBlob(md, `plano-teologico-relatorio-${activePlan.year}-${todayISO()}.md`, 'text/markdown;charset=utf-8');
     setToast('Relatório Markdown exportado.');
   };
 
@@ -579,14 +2031,45 @@ export default function App() {
       }
       await db.transaction(
         'rw',
-        [db.records, db.notes, db.journal, db.studySessions, db.flashcards],
+        [
+          db.records,
+          db.notes,
+          db.journal,
+          db.studySessions,
+          db.flashcards,
+          db.academicPlans,
+          db.subjects,
+          db.customBooks,
+          db.subjectBooks,
+          db.customLessons,
+          db.customAssignments,
+        ],
         async () => {
+          for (const p of (parsed.academicPlans ?? []) as AcademicPlanRecord[]) {
+            if (p?.id && p.title) await db.academicPlans.put({ ...p, scope });
+          }
+          for (const s of (parsed.subjects ?? []) as SubjectRecord[]) {
+            if (s?.id && s.name) await db.subjects.put({ ...s, scope });
+          }
+          for (const b of (parsed.customBooks ?? []) as BookRecord[]) {
+            if (b?.id && b.title) await db.customBooks.put({ ...b, scope });
+          }
+          for (const sb of (parsed.subjectBooks ?? []) as SubjectBookCrossRef[]) {
+            if (sb?.id && sb.subjectId && sb.bookId) await db.subjectBooks.put({ ...sb, scope });
+          }
+          for (const l of (parsed.customLessons ?? []) as CustomLessonRecord[]) {
+            if (l?.id && l.title) await db.customLessons.put({ ...l, scope });
+          }
+          for (const a of (parsed.customAssignments ?? []) as CustomAssignmentRecord[]) {
+            if (a?.id && a.title) await db.customAssignments.put({ ...a, scope });
+          }
           for (const r of (parsed.records ?? []) as ProgressRecord[]) {
             if (r?.entityType && r.entityId && r.updatedAt) {
-              const key = recordKey(r.entityType, r.entityId, scope);
+              const planId = r.academicPlanId || OFFICIAL_PLAN_2027_ID;
+              const key = recordKey(r.entityType, r.entityId, scope, planId);
               const existing = await db.records.get(key);
               if (!existing || new Date(r.updatedAt).getTime() > new Date(existing.updatedAt).getTime()) {
-                await db.records.put({ ...r, key, scope, syncedAt: null });
+                await db.records.put({ ...r, key, scope, academicPlanId: planId, syncedAt: null });
               }
             }
           }
@@ -611,26 +2094,27 @@ export default function App() {
     }
   };
 
-  // Grouped Sidebar Navigation (4 clear groups with DS 4.0 Analytics, Disciplines & Achievements)
+  // Grouped Sidebar Navigation with Dynamic Multi-Year Plan counts
   const sidebarGroups: SidebarGroup[] = useMemo(
     () => [
       {
         title: 'MINHA JORNADA',
         items: [
           { id: 'dashboard', label: 'Visão geral', icon: <Home size={17} /> },
+          { id: 'plans', label: 'Planos acadêmicos', icon: <FolderKanban size={17} />, badge: plans.filter(p => p.status !== 'archived').length },
           { id: 'analytics', label: 'Minha evolução', icon: <TrendingUp size={17} /> },
           { id: 'calendar', label: 'Calendário', icon: <CalendarDays size={17} /> },
-          { id: 'lessons', label: 'Aulas', icon: <GraduationCap size={17} />, badge: lessons.length },
-          { id: 'devotional', label: 'Devocionais', icon: <Heart size={17} />, badge: devotionals.length },
+          { id: 'lessons', label: 'Aulas', icon: <GraduationCap size={17} />, badge: planLessons.length },
+          { id: 'devotional', label: 'Devocionais', icon: <Heart size={17} />, badge: planDevotionals.length },
         ],
       },
       {
         title: 'APRENDIZAGEM',
         items: [
-          { id: 'disciplines', label: 'Disciplinas', icon: <Compass size={17} />, badge: disciplines.length },
-          { id: 'library', label: 'Biblioteca', icon: <LibraryBig size={17} />, badge: books.length },
+          { id: 'disciplines', label: 'Minhas disciplinas', icon: <Compass size={17} />, badge: activeDisciplineNames.length },
+          { id: 'library', label: 'Biblioteca', icon: <LibraryBig size={17} />, badge: catalogBooks.filter(b => !b.archived).length },
           { id: 'indexes', label: 'Índices bibliográficos', icon: <BookMarked size={17} />, badge: indexes.length },
-          { id: 'deliveries', label: 'Avaliações', icon: <ListChecks size={17} />, badge: assignments.length },
+          { id: 'deliveries', label: 'Avaliações', icon: <ListChecks size={17} />, badge: planAssignments.length },
           { id: 'flashcards', label: 'Flashcards', icon: <Layers size={17} />, badge: analytics.dueFlashcardsCount || undefined },
           { id: 'quizzes', label: 'Simulados', icon: <HelpCircle size={17} /> },
           { id: 'pomodoro', label: 'Sessões de estudo', icon: <Timer size={17} /> },
@@ -656,7 +2140,17 @@ export default function App() {
         ],
       },
     ],
-    [analytics.dueFlashcardsCount, notes.length, favorites.length],
+    [
+      plans,
+      planLessons.length,
+      planDevotionals.length,
+      activeDisciplineNames.length,
+      catalogBooks,
+      planAssignments.length,
+      analytics.dueFlashcardsCount,
+      notes.length,
+      favorites.length,
+    ],
   );
 
   const notifications = useMemo(() => {
@@ -664,8 +2158,8 @@ export default function App() {
     if (analytics.isPreStart) {
       items.push({
         id: 'pre-start',
-        title: `Faltam ${analytics.daysUntilStart} dia(s) para o ciclo 2027`,
-        subtitle: 'Início oficial em 01/01/2027 — explore disciplinas e obras para se preparar.',
+        title: `Faltam ${analytics.daysUntilStart} dia(s) para ${activePlan.title}`,
+        subtitle: `Início em ${formatDate(analytics.startDateIso)} — explore disciplinas e livros para se preparar.`,
         onClick: () => { setNotifOpen(false); setPage('calendar'); },
       });
     }
@@ -688,13 +2182,22 @@ export default function App() {
     if (nextLesson) {
       items.push({
         id: 'next-lesson',
-        title: `Próximo encontro: ${String(nextLesson['Tópico'] ?? '')}`,
-        subtitle: `${formatDate(nextLesson.date)} · ${String(nextLesson['Matéria'] ?? '')}`,
+        title: `Próximo encontro: ${nextLesson.topic}`,
+        subtitle: `${formatDate(nextLesson.date)} · ${nextLesson.discipline}`,
         onClick: () => { setNotifOpen(false); openReader('lesson', nextLesson.id); },
       });
     }
     return items;
-  }, [analytics.isPreStart, analytics.daysUntilStart, analytics.overdueLessonsCount, analytics.dueFlashcardsCount, nextLesson, openReader]);
+  }, [
+    analytics.isPreStart,
+    analytics.daysUntilStart,
+    analytics.startDateIso,
+    analytics.overdueLessonsCount,
+    analytics.dueFlashcardsCount,
+    activePlan.title,
+    nextLesson,
+    openReader,
+  ]);
 
   const meta = PAGE_META[page];
 
@@ -708,6 +2211,7 @@ export default function App() {
         onSelect={id => setPage(id as AppPage)}
         onToggleCollapse={() => void updatePrefs({ sidebarCollapsed: !prefs.sidebarCollapsed })}
         onCloseMobile={() => setMobileMenu(false)}
+        brandSubtitle={`Formação ${activePlan.year}`}
       />
 
       <div className={`ds-main ${prefs.sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -717,6 +2221,14 @@ export default function App() {
           onOpenMobileMenu={() => setMobileMenu(true)}
           rightContent={
             <>
+              {/* RF03: Always-visible Academic Plan Selector */}
+              <TheologyAcademicPlanSelector
+                plans={plans}
+                activePlanId={activePlan.id}
+                onSelectPlan={planId => void handleActivatePlan(planId)}
+                onManagePlans={() => setPage('plans')}
+              />
+
               <button
                 type="button"
                 className="ds-search-trigger"
@@ -736,27 +2248,12 @@ export default function App() {
                 />
               </div>
 
-              <button
-                type="button"
-                className="ds-sync-indicator ds-desktop-only"
-                onClick={() => setPage('settings')}
-                title={syncMessage || 'Status de armazenamento e sincronização'}
-              >
-                {syncState === 'synced' || syncState === 'ready' ? (
-                  <Cloud size={15} style={{ color: 'var(--ds-success)' }} />
-                ) : (
-                  <CloudOff size={15} style={{ color: 'var(--ds-text-muted)' }} />
-                )}
-                <span>
-                  {syncState === 'syncing'
-                    ? 'Sincronizando'
-                    : syncState === 'synced'
-                      ? 'Sincronizado'
-                      : user
-                        ? 'Conectado'
-                        : 'Offline local'}
-                </span>
-              </button>
+              {/* RF02: Interactive Cloud Sync Status Indicator */}
+              <TheologySyncStatus
+                state={syncVisualState}
+                pendingCount={pendingOutboxCount}
+                onClick={() => setSyncDialogOpen(true)}
+              />
 
               <div style={{ position: 'relative' }}>
                 <button
@@ -785,7 +2282,7 @@ export default function App() {
                 {notifOpen && (
                   <div className="th-notif-popover" role="region" aria-label="Notificações do plano">
                     <div className="th-between" style={{ marginBottom: 8 }}>
-                      <strong className="t-title-sm">Alertas do plano</strong>
+                      <strong className="t-title-sm">Alertas — {activePlan.year}</strong>
                       <button
                         type="button"
                         className="t-label-md"
@@ -796,24 +2293,28 @@ export default function App() {
                       </button>
                     </div>
                     <div className="th-stack-xs">
-                      {notifications.map(n => (
-                        <button
-                          key={n.id}
-                          type="button"
-                          onClick={n.onClick}
-                          style={{
-                            textAlign: 'left',
-                            padding: '10px 12px',
-                            borderRadius: 10,
-                            border: '1px solid var(--ds-border-subtle)',
-                            background: 'var(--ds-canvas)',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <strong className="t-label-lg" style={{ display: 'block', color: 'var(--ds-text-primary)' }}>{n.title}</strong>
-                          <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>{n.subtitle}</span>
-                        </button>
-                      ))}
+                      {notifications.length === 0 ? (
+                        <p className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>Nenhum alerta pendente.</p>
+                      ) : (
+                        notifications.map(n => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={n.onClick}
+                            style={{
+                              textAlign: 'left',
+                              padding: '10px 12px',
+                              borderRadius: 10,
+                              border: '1px solid var(--ds-border-subtle)',
+                              background: 'var(--ds-canvas)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <strong className="t-label-lg" style={{ display: 'block', color: 'var(--ds-text-primary)' }}>{n.title}</strong>
+                            <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>{n.subtitle}</span>
+                          </button>
+                        ))
+                      )}
                     </div>
                   </div>
                 )}
@@ -822,10 +2323,19 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setPage('preferences')}
-                aria-label="Perfil e preferências"
+                aria-label="Conta Google e preferências"
                 style={{ border: 0, background: 'transparent', padding: 0 }}
               >
-                <TheologyAvatar initials={prefs.displayName || user?.email || 'PT'} size={34} />
+                {authUser?.avatarUrl ? (
+                  <img
+                    src={authUser.avatarUrl}
+                    alt={authUser.fullName}
+                    referrerPolicy="no-referrer"
+                    style={{ width: 34, height: 34, borderRadius: '50%', objectFit: 'cover', border: '1px solid var(--ds-border)' }}
+                  />
+                ) : (
+                  <TheologyAvatar initials={prefs.displayName || authUser?.fullName || 'PT'} size={34} />
+                )}
               </button>
             </>
           }
@@ -834,6 +2344,12 @@ export default function App() {
         <main className="ds-page">
           {page === 'dashboard' && (
             <DashboardPage
+              activePlan={activePlan}
+              planSubjects={planSubjects}
+              planLessons={planLessons}
+              planAssignments={planAssignments}
+              catalogBooks={catalogBooks}
+              subjectBooks={subjectBooks}
               prefs={prefs}
               analytics={analytics}
               records={records}
@@ -851,8 +2367,31 @@ export default function App() {
             />
           )}
 
+          {page === 'plans' && (
+            <PlansPage
+              plans={plans}
+              activePlanId={activePlan.id}
+              subjects={allSubjects}
+              customLessons={customLessons}
+              subjectBooks={subjectBooks}
+              allUserRecords={allUserRecords}
+              onActivatePlan={handleActivatePlan}
+              onCreatePlan={handleCreatePlan}
+              onUpdatePlan={handleUpdatePlan}
+              onToggleArchivePlan={handleToggleArchivePlan}
+              onDeletePlan={handleDeletePlan}
+            />
+          )}
+
           {page === 'analytics' && (
             <AnalyticsPage
+              activePlan={activePlan}
+              planSubjects={planSubjects}
+              planLessons={planLessons}
+              planAssignments={planAssignments}
+              planDevotionals={planDevotionals}
+              catalogBooks={catalogBooks}
+              subjectBooks={subjectBooks}
               analytics={analytics}
               records={records}
               studySessions={studySessions}
@@ -870,18 +2409,49 @@ export default function App() {
 
           {page === 'disciplines' && (
             <DisciplinesPage
+              plans={plans}
+              activePlan={activePlan}
+              subjects={planSubjects}
+              allSubjects={allSubjects}
+              planLessons={planLessons}
+              planAssignments={planAssignments}
+              catalogBooks={catalogBooks}
+              subjectBooks={subjectBooks}
+              customLessons={customLessons}
+              notes={notes}
               selectedDiscipline={selectedDiscipline}
               onSelectDiscipline={setSelectedDiscipline}
               records={records}
               studySessions={studySessions}
               onOpenLessonReader={id => openReader('lesson', id)}
+              onToggleLessonStatus={async (lessonId, done) => {
+                await update('lesson', lessonId, { status: done ? 'Sim' : 'Não' });
+              }}
               onNavigateLibrary={() => setPage('library')}
               onNavigateDeliveries={() => setPage('deliveries')}
+              onCreateSubject={handleCreateSubject}
+              onUpdateSubject={handleUpdateSubject}
+              onReorderSubject={handleReorderSubject}
+              onToggleArchiveSubject={handleToggleArchiveSubject}
+              onDeleteSubject={handleDeleteSubject}
+              onLinkBookToSubject={handleLinkBookToSubject}
+              onUnlinkBookFromSubject={handleUnlinkBookFromSubject}
+              onUpdateReadingPlan={handleUpdateReadingPlan}
+              onCreateBookAndLink={handleCreateBookAndLink}
+              onCreateCustomLesson={handleCreateCustomLesson}
+              onUpdateCustomLesson={handleUpdateCustomLesson}
+              onDuplicateCustomLesson={handleDuplicateCustomLesson}
+              onArchiveCustomLesson={handleArchiveCustomLesson}
+              onCreateCustomAssignment={handleCreateCustomAssignment}
             />
           )}
 
           {page === 'calendar' && (
             <CalendarPage
+              activePlan={activePlan}
+              planLessons={planLessons}
+              planAssignments={planAssignments}
+              planDevotionals={planDevotionals}
               records={records}
               studySessions={studySessions}
               update={update}
@@ -892,6 +2462,9 @@ export default function App() {
 
           {page === 'lessons' && (
             <LessonsPage
+              activePlan={activePlan}
+              planSubjects={planSubjects}
+              planLessons={planLessons}
               records={records}
               favorites={favorites}
               update={update}
@@ -905,35 +2478,58 @@ export default function App() {
                 setNoteDraft({ discipline: disc, title, scripture });
                 setPage('notes');
               }}
+              onOpenNewLessonModal={() => setNewLessonModalOpen(true)}
             />
           )}
 
           {page === 'devotional' && (
             <DevotionalPage
+              activePlan={activePlan}
+              planDevotionals={planDevotionals}
               records={records}
               streakDays={analytics.studyStreakDays}
               update={update}
               onOpenReader={id => openReader('devotional', id)}
               onOpenJournal={() => setPage('journal')}
+              onEnableDevotionalsForPlan={async () => {
+                await handleUpdatePlan(activePlan.id, { includeOfficialDevotionals: true });
+              }}
             />
           )}
 
           {page === 'library' && (
-            <LibraryPage
-              records={records}
-              favorites={favorites}
-              update={update}
-              onToggleFavorite={item => void toggleFavorite(item)}
+            <DynamicLibraryPage
+              catalog={catalogBooks}
+              plans={plans}
+              activePlanId={activePlan.id}
+              subjects={allSubjects}
+              subjectBooks={subjectBooks}
+              onCreateBook={handleCreateBook}
+              onUpdateBook={handleUpdateBook}
+              onUpdateBookProgress={handleUpdateBookProgress}
+              onToggleFavoriteBook={handleToggleFavoriteBook}
+              onToggleArchiveBook={handleToggleArchiveBook}
+              onDeleteCustomBook={handleDeleteCustomBook}
+              onToggleBookSubjectLink={handleToggleBookSubjectLink}
             />
           )}
 
           {page === 'indexes' && <IndexesPage />}
 
-          {page === 'deliveries' && <DeliveriesPage records={records} update={update} />}
+          {page === 'deliveries' && (
+            <DeliveriesPage
+              activePlan={activePlan}
+              planAssignments={planAssignments}
+              records={records}
+              update={update}
+              onOpenNewAssignmentModal={() => setNewAssignmentModalOpen(true)}
+            />
+          )}
 
           {page === 'flashcards' && (
             <FlashcardsPage
               flashcards={flashcards}
+              availableDisciplines={activeDisciplineNames}
               onCreate={async (front, back, discipline) => {
                 await db.flashcards.put({
                   id: `fc-${Date.now()}`,
@@ -990,11 +2586,13 @@ export default function App() {
           {page === 'pomodoro' && (
             <PomodoroPage
               sessions={studySessions}
+              availableDisciplines={activeDisciplineNames}
               initialDiscipline={pomodoroDiscipline}
               onLogSession={async (minutes, discipline, mode) => {
                 await db.studySessions.put({
                   id: `sess-${Date.now()}`,
                   scope,
+                  academicPlanId: activePlan.id,
                   date: todayISO(),
                   durationMinutes: minutes,
                   mode,
@@ -1002,7 +2600,7 @@ export default function App() {
                   completedAt: new Date().toISOString(),
                 });
                 await refreshAllData();
-                setToast(`Sessão de ${minutes} min registrada.`);
+                setToast(`Sessão de ${minutes} min registrada em ${activePlan.title}.`);
               }}
             />
           )}
@@ -1010,6 +2608,7 @@ export default function App() {
           {page === 'notes' && (
             <NotesPage
               notes={notes}
+              availableDisciplines={activeDisciplineNames}
               initialDraft={noteDraft}
               onSaveNote={async (payload, existingId) => {
                 await db.notes.put({
@@ -1084,11 +2683,14 @@ export default function App() {
 
           {page === 'progress' && (
             <ProgressPage
+              activePlan={activePlan}
+              planLessons={planLessons}
               analytics={analytics}
               prefs={prefs}
               records={records}
               onUpdateGoal={async (weeklyHoursGoal, weeklyLessonsGoal) => {
                 await updatePrefs({ weeklyHoursGoal, weeklyLessonsGoal });
+                await handleUpdatePlan(activePlan.id, { weeklyHoursGoal, weeklyLessonsGoal });
                 setToast('Metas semanais atualizadas.');
               }}
             />
@@ -1099,6 +2701,12 @@ export default function App() {
           {page === 'preferences' && (
             <PreferencesPage
               prefs={prefs}
+              authUser={authUser}
+              authLoading={authLoading}
+              authError={syncVisualState === 'error' ? syncMessage : ''}
+              onSignInGoogle={() => void handleSignInGoogle(false)}
+              onSwitchGoogleAccount={() => void handleSignInGoogle(true)}
+              onSignOutGoogle={() => void handleSignOutGoogle()}
               onSavePrefs={async patch => {
                 await updatePrefs(patch);
                 setToast('Preferências atualizadas.');
@@ -1121,19 +2729,16 @@ export default function App() {
 
           {page === 'settings' && (
             <SyncSettingsPage
-              user={user}
-              syncState={syncState}
+              authUser={authUser}
+              syncState={syncVisualState}
               syncMessage={syncMessage}
-              busy={busy}
+              pendingOutboxCount={pendingOutboxCount}
+              busy={syncBusy || authLoading}
               prefs={prefs}
-              authEmail={authEmail}
-              setAuthEmail={setAuthEmail}
-              authPassword={authPassword}
-              setAuthPassword={setAuthPassword}
-              authMode={authMode}
-              setAuthMode={setAuthMode}
-              authSubmit={authSubmit}
-              logout={logout}
+              onSignInGoogle={() => void handleSignInGoogle(false)}
+              onSwitchGoogleAccount={() => void handleSignInGoogle(true)}
+              onSignOutGoogle={() => void handleSignOutGoogle()}
+              onOpenSyncDialog={() => setSyncDialogOpen(true)}
               performSync={performSync}
               deleteAccount={deleteAccount}
               onSavePrefs={async patch => {
@@ -1155,7 +2760,11 @@ export default function App() {
         </main>
 
         <footer className="ds-footer">
-          <span>Plano Teológico 2027 · Formação anual offline-first</span>
+          <span>
+            {activePlan.title.includes(String(activePlan.year))
+              ? activePlan.title
+              : `${activePlan.title} (${activePlan.year})`} · Plataforma Teológica Offline-First
+          </span>
           <div className="ds-footer-links">
             <a href="/politica-de-privacidade.html" target="_blank" rel="noreferrer">Privacidade</a>
             <a href="/solicitar-exclusao.html" target="_blank" rel="noreferrer">Excluir conta</a>
@@ -1168,10 +2777,10 @@ export default function App() {
       <nav className="ds-mobile-bottom-nav" aria-label="Navegação rápida mobile">
         {[
           { id: 'dashboard' as AppPage, label: 'Início', icon: <Home size={18} /> },
+          { id: 'disciplines' as AppPage, label: 'Disciplinas', icon: <Compass size={18} /> },
           { id: 'lessons' as AppPage, label: 'Aulas', icon: <GraduationCap size={18} /> },
-          { id: 'devotional' as AppPage, label: 'Devocional', icon: <Heart size={18} /> },
           { id: 'library' as AppPage, label: 'Biblioteca', icon: <LibraryBig size={18} /> },
-          { id: 'analytics' as AppPage, label: 'Evolução', icon: <TrendingUp size={18} /> },
+          { id: 'plans' as AppPage, label: 'Planos', icon: <FolderKanban size={18} /> },
         ].map(item => {
           const active = page === item.id;
           return (
@@ -1189,18 +2798,64 @@ export default function App() {
         })}
       </nav>
 
+      {/* RF02: Interactive Cloud Sync & Google Auth Dialog */}
+      <TheologySyncDialog
+        open={syncDialogOpen}
+        onClose={() => setSyncDialogOpen(false)}
+        state={syncVisualState}
+        user={authUser}
+        cloudConfigured={cloudConfigured}
+        isOnline={isOnline}
+        pendingCount={pendingOutboxCount}
+        lastSyncedAt={prefs.lastSyncedAt}
+        syncError={syncVisualState === 'error' ? syncMessage : ''}
+        prefs={prefs}
+        authLoading={authLoading}
+        guestMigration={guestMigration}
+        onSignInGoogle={() => void handleSignInGoogle(false)}
+        onSwitchAccount={() => void handleSignInGoogle(true)}
+        onSignOut={() => void handleSignOutGoogle()}
+        onSyncNow={() => void performSync()}
+        onMigrateGuest={strategy => void handleMigrateGuest(strategy)}
+        onUpdatePrefs={patch => void updatePrefs(patch)}
+      />
+
+      {/* RF07: Global Quick Modals for New Lesson & New Assignment */}
+      <CustomLessonModal
+        open={newLessonModalOpen}
+        onClose={() => setNewLessonModalOpen(false)}
+        subjects={planSubjects.filter(s => s.status !== 'archived')}
+        defaultYear={activePlan.year}
+        availableBooks={catalogBooks.filter(b => !b.archived)}
+        onSubmit={values => {
+          setNewLessonModalOpen(false);
+          void handleCreateCustomLesson(values);
+        }}
+      />
+
+      <CustomAssignmentModal
+        open={newAssignmentModalOpen}
+        onClose={() => setNewAssignmentModalOpen(false)}
+        subjects={planSubjects.filter(s => s.status !== 'archived')}
+        defaultYear={activePlan.year}
+        onSubmit={values => {
+          setNewAssignmentModalOpen(false);
+          void handleCreateCustomAssignment(values);
+        }}
+      />
+
       {/* Global Search Modal (Ctrl+K) */}
       <TheologyDialog
         open={globalSearchOpen}
         title="Busca global"
-        description="Pesquise em aulas, textos bíblicos, devocionais e referências bibliográficas."
+        description={`Pesquise em disciplinas, aulas de ${activePlan.year}, devocionais e na biblioteca dinâmica.`}
         onClose={() => setGlobalSearchOpen(false)}
       >
         <div className="th-stack-sm">
           <TheologySearchBar
             value={globalQuery}
             onChange={setGlobalQuery}
-            placeholder="Digite pelo menos 2 caracteres (ex.: Romanos, Hermenêutica, Gênesis)…"
+            placeholder="Digite pelo menos 2 caracteres (ex.: Romanos, Psicologia, ISBN)…"
             ariaLabel="Campo de busca global"
           />
           {globalQuery.trim().length >= 2 && globalResults.length === 0 && (
