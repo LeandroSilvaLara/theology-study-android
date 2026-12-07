@@ -238,7 +238,8 @@ private fun PlanoAppShell(
                         onOpenProgressReport = { navController.navigate(PlanoRoutes.ProgressReport) },
                         onOpenStudyMode = { navController.navigate(PlanoRoutes.StudyMode) },
                         onOpenFlashcards = { navController.navigate(PlanoRoutes.Flashcards) },
-                        onOpenQuizzes = { navController.navigate(PlanoRoutes.Quizzes) }
+                        onOpenQuizzes = { navController.navigate(PlanoRoutes.Quizzes) },
+                        onOpenLibrary = { navigateTopLevel(PlanoRoutes.Library) }
                     )
                 }
 

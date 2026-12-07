@@ -40,6 +40,7 @@ import { SemanticIconBox, SubjectIconByKey } from './icons';
 import { importarLivroPorUrl } from '../lib/bookImporter';
 import type {
   AcademicPlanRecord,
+  BookFormat,
   BookReadingStatus,
   SubjectBookCrossRef,
   SubjectBookPriority,
@@ -84,7 +85,7 @@ const SUBJECT_ICON_OPTIONS: Array<{ key: SubjectIconKey; label: string }> = [
 // 1. TheologyGoogleSignInButton (RF01)
 // ============================================================================
 export function TheologyGoogleSignInButton({
-  label = 'Continuar com Google',
+  label = 'Entrar com Google',
   loading = false,
   disabled = false,
   onClick,
@@ -221,9 +222,9 @@ export function TheologyAccountCard({
               fontSize: '0.84rem',
             }}
           >
-            <strong>Configuração pendente do servidor:</strong> para ativar login Google e sincronização real, defina{' '}
-            <code>VITE_SUPABASE_URL</code> e <code>VITE_SUPABASE_ANON_KEY</code> e habilite o provedor Google no Supabase
-            (veja <code>docs/GOOGLE_AUTH_SETUP.md</code>). O modo local permanece 100% operacional.
+            <strong>Sincronização em nuvem indisponível nesta versão:</strong> esta compilação ainda não recebeu as
+            credenciais públicas do servidor de autenticação. Você pode continuar utilizando todo o aplicativo no modo
+            local com seus dados salvos no dispositivo.
           </div>
         )}
 
@@ -245,7 +246,7 @@ export function TheologyAccountCard({
         <div className="th-row-wrap" style={{ gap: 8 }}>
           {!user ? (
             <TheologyGoogleSignInButton
-              label="Continuar com Google"
+              label="Entrar com Google"
               loading={authLoading}
               onClick={onSignInGoogle}
             />
@@ -257,17 +258,155 @@ export function TheologyAccountCard({
                 onClick={onSwitchAccount}
               />
               <TheologyOutlinedButton size="sm" icon={<LogOut size={14} />} onClick={onSignOut}>
-                Desconectar conta
+                Sair da conta
               </TheologyOutlinedButton>
             </>
           )}
         </div>
         <p className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
-          Escopo mínimo: utilizamos sua conta Google apenas para autenticação (nome, e-mail e foto). Nenhum acesso à caixa
-          de entrada do Gmail ou ao Google Drive é solicitado.
+          Privacidade garantida: usamos sua conta Google apenas para identificar seu perfil (nome, e-mail e foto) e
+          sincronizar seus estudos entre dispositivos. Nenhum acesso ao Gmail ou Google Drive é solicitado.
         </p>
       </div>
     </TheologyCard>
+  );
+}
+
+// ============================================================================
+// 2B. TheologyAuthWelcomeModal (RF01 — Modern Welcome & Google Sign-In UX)
+// ============================================================================
+export function TheologyAuthWelcomeModal({
+  open,
+  cloudConfigured,
+  authLoading,
+  authError,
+  onSignInGoogle,
+  onContinueOffline,
+}: {
+  open: boolean;
+  cloudConfigured: boolean;
+  authLoading?: boolean;
+  authError?: string;
+  onSignInGoogle: () => void;
+  onContinueOffline: () => void;
+}) {
+  return (
+    <TheologyDialog
+      open={open}
+      onClose={onContinueOffline}
+      title="Bem-vindo ao Plano Teológico"
+      width={500}
+    >
+      <div className="th-stack-md" data-testid="auth-welcome-modal">
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 14,
+            padding: '14px 16px',
+            borderRadius: 14,
+            background: 'var(--ds-academic-subtle)',
+            border: '1px solid var(--ds-border-subtle)',
+          }}
+        >
+          <div
+            style={{
+              width: 48,
+              height: 48,
+              borderRadius: 14,
+              background: 'var(--ds-navy)',
+              color: '#fff',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+              fontFamily: 'var(--font-serif)',
+              fontWeight: 700,
+              fontSize: '1.15rem',
+            }}
+            aria-hidden="true"
+          >
+            PT
+          </div>
+          <div>
+            <span className="th-eyebrow">FORMAÇÃO TEOLÓGICA MULTI-ANUAL</span>
+            <h3 className="t-title-md" style={{ marginTop: 2 }}>
+              Seus estudos sincronizados onde você estiver
+            </h3>
+          </div>
+        </div>
+
+        <p className="t-body-md" style={{ color: 'var(--ds-text-secondary)' }}>
+          Entre com sua conta Google para manter seus planos acadêmicos, disciplinas, biblioteca pessoal, leituras e
+          metas sincronizados entre o navegador e o aplicativo Android — sem criar outra senha.
+        </p>
+
+        <div
+          style={{
+            padding: '12px 14px',
+            borderRadius: 12,
+            background: 'var(--ds-canvas)',
+            border: '1px solid var(--ds-border-subtle)',
+          }}
+          className="th-stack-xs"
+        >
+          <div className="th-row" style={{ gap: 8 }}>
+            <ShieldCheck size={16} style={{ color: 'var(--ds-devotional)', flexShrink: 0 }} aria-hidden="true" />
+            <strong className="t-label-lg">Privacidade e segurança em primeiro lugar</strong>
+          </div>
+          <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+            Solicitamos apenas sua identidade básica (nome, e-mail e foto). Nunca acessamos seu Gmail ou Google Drive, e
+            suas anotações privadas só sincronizam se você autorizar.
+          </p>
+        </div>
+
+        {!cloudConfigured && (
+          <div
+            style={{
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--ds-assessment-subtle)',
+              border: '1px solid var(--ds-border)',
+              fontSize: '0.84rem',
+            }}
+          >
+            A conexão com a nuvem não está habilitada neste ambiente de demonstração. Você pode começar agora mesmo no
+            modo offline com todos os recursos locais disponíveis.
+          </div>
+        )}
+
+        {authError && (
+          <div
+            role="alert"
+            style={{
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--ds-error-subtle)',
+              color: 'var(--ds-error)',
+              fontSize: '0.84rem',
+            }}
+          >
+            {authError}
+          </div>
+        )}
+
+        <div className="th-stack-sm">
+          <TheologyGoogleSignInButton
+            label="Entrar com Google"
+            loading={authLoading}
+            fullWidth
+            onClick={onSignInGoogle}
+          />
+          <TheologyOutlinedButton
+            fullWidth
+            data-testid="continue-offline-btn"
+            onClick={onContinueOffline}
+          >
+            Continuar sem conta (modo offline)
+          </TheologyOutlinedButton>
+        </div>
+      </div>
+    </TheologyDialog>
   );
 }
 
@@ -1056,6 +1195,7 @@ export interface BookFormSubmitValues {
   totalPages: number | null;
   language: string;
   category: string;
+  format: BookFormat;
   description: string;
   coverUrl: string;
   referenceUrl: string;
@@ -1094,6 +1234,7 @@ export function TheologyBookForm({
   const [totalPages, setTotalPages] = useState('');
   const [language, setLanguage] = useState('Português');
   const [category, setCategory] = useState('');
+  const [format, setFormat] = useState<BookFormat>('Físico');
   const [description, setDescription] = useState('');
   const [coverUrl, setCoverUrl] = useState('');
   const [referenceUrl, setReferenceUrl] = useState('');
@@ -1122,6 +1263,7 @@ export function TheologyBookForm({
     setTotalPages(initial?.totalPages ? String(initial.totalPages) : '');
     setLanguage(initial?.language || 'Português');
     setCategory(initial?.category ?? '');
+    setFormat(initial?.format ?? 'Físico');
     setDescription(initial?.description ?? '');
     setCoverUrl(initial?.coverUrl ?? '');
     setReferenceUrl(initial?.referenceUrl ?? '');
@@ -1190,6 +1332,7 @@ export function TheologyBookForm({
       totalPages: totalPages.trim() ? Number(totalPages) : null,
       language: language.trim() || 'Português',
       category: category.trim(),
+      format,
       description: description.trim(),
       coverUrl: coverUrl.trim(),
       referenceUrl: referenceUrl.trim(),
@@ -1435,10 +1578,23 @@ export function TheologyBookForm({
           </div>
         </div>
 
-        <div className="ds-grid-2">
+        <div className="ds-grid-3">
           <div className="th-stack-xs">
             <label htmlFor="book-category" className="t-label-md">Categoria / Área</label>
             <input id="book-category" className="th-input" placeholder="Ex.: Teologia Pastoral" value={category} onChange={e => setCategory(e.target.value)} />
+          </div>
+          <div className="th-stack-xs">
+            <label htmlFor="book-format" className="t-label-md">Formato da obra</label>
+            <select
+              id="book-format"
+              className="th-select"
+              value={format}
+              onChange={e => setFormat(e.target.value as BookFormat)}
+            >
+              <option value="Físico">Físico</option>
+              <option value="Digital">Digital (PDF / ePub)</option>
+              <option value="Kindle">Kindle</option>
+            </select>
           </div>
           {!initial && subjects.length > 0 && (
             <div className="th-stack-xs">
@@ -1473,6 +1629,7 @@ export function TheologyBookForm({
               <option value="Em andamento">Em andamento</option>
               <option value="Concluído">Concluído</option>
               <option value="Pausado">Pausado</option>
+              <option value="Lista de desejos">Lista de desejos</option>
             </select>
           </div>
           <div className="th-stack-xs">

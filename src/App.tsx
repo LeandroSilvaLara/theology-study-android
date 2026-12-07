@@ -27,12 +27,15 @@ import {
 } from 'lucide-react';
 import {
   TheologyAcademicPlanSelector,
+  TheologyAuthWelcomeModal,
   TheologyAvatar,
+  TheologyBookForm,
   TheologyDialog,
   TheologyLoadingState,
   TheologySearchBar,
   TheologySidebar,
   TheologySnackbar,
+  TheologySubjectForm,
   TheologySyncDialog,
   TheologySyncStatus,
   TheologyThemeSelector,
@@ -111,6 +114,7 @@ import {
 } from './lib/studyEngines';
 import {
   cloudConfigured,
+  consumeOAuthRedirectError,
   inspectGuestMigrationNeed,
   mapSupabaseUser,
   migrateGuestDataToAccount,
@@ -249,6 +253,10 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [newLessonModalOpen, setNewLessonModalOpen] = useState(false);
   const [newAssignmentModalOpen, setNewAssignmentModalOpen] = useState(false);
+  const [quickBookModalOpen, setQuickBookModalOpen] = useState(false);
+  const [quickSubjectModalOpen, setQuickSubjectModalOpen] = useState(false);
+  const [prefsHydrated, setPrefsHydrated] = useState(false);
+  const [oauthErrorNotice, setOauthErrorNotice] = useState('');
 
   const syncTimer = useRef<number | null>(null);
 
@@ -320,6 +328,7 @@ export default function App() {
     setFavorites(favList);
     setHighlights(hlList);
     setPendingOutboxCount(pendingCount);
+    setPrefsHydrated(true);
   }, [scope]);
 
   useEffect(() => {
@@ -512,8 +521,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Real Supabase Google OAuth session listener + guest data migration check (RF01)
+  // Real Supabase Google OAuth session listener + OAuth error handling + guest data migration check (RF01)
   useEffect(() => {
+    const redirectErr = consumeOAuthRedirectError();
+    if (redirectErr) {
+      setOauthErrorNotice(redirectErr);
+      setSyncStatusOverride('error');
+      setSyncMessage(redirectErr);
+      setToast(redirectErr);
+    }
+
     if (!supabase) return;
     let alive = true;
     const handleSessionUser = async (rawUser: Parameters<typeof mapSupabaseUser>[0]) => {
@@ -521,6 +538,7 @@ export default function App() {
       if (!alive) return;
       setAuthUser(mapped);
       if (mapped) {
+        setOauthErrorNotice('');
         const migration = await inspectGuestMigrationNeed(mapped.id);
         if (alive) {
           setGuestMigration(migration.hasLocalGuestData ? migration : null);
@@ -816,7 +834,10 @@ export default function App() {
     setSyncStatusOverride('syncing');
     setSyncMessage('Sincronizando planos, disciplinas, biblioteca e progresso com a nuvem…');
     try {
-      const result = await syncProgress(authUser.id);
+      const result = await syncProgress(authUser.id, {
+        allowPrivateNotesSync: prefs.allowPrivateNotesSync,
+        allowJournalSync: prefs.allowJournalSync,
+      });
       await updatePrefs({ lastSyncedAt: new Date().toISOString() });
       await refreshAllData();
       setSyncStatusOverride('synced');
@@ -830,7 +851,7 @@ export default function App() {
     } finally {
       setSyncBusy(false);
     }
-  }, [authUser, isOnline, refreshAllData, updatePrefs]);
+  }, [authUser, isOnline, prefs.allowJournalSync, prefs.allowPrivateNotesSync, refreshAllData, updatePrefs]);
 
   // Auto-sync when regaining network connectivity
   useEffect(() => {
@@ -864,12 +885,15 @@ export default function App() {
   // ============================================================================
   const handleSignInGoogle = useCallback(async (switchAccount = false) => {
     setAuthLoading(true);
+    setOauthErrorNotice('');
     setSyncMessage('');
     try {
       await signInWithGoogle({ switchAccount });
     } catch (e) {
+      const message = e instanceof Error ? e.message : 'Não foi possível conectar com o Google.';
+      setOauthErrorNotice(message);
       setSyncStatusOverride('error');
-      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível conectar com o Google.');
+      setSyncMessage(message);
     } finally {
       setAuthLoading(false);
     }
@@ -1470,6 +1494,7 @@ export default function App() {
         totalPages: values.totalPages,
         language: values.language,
         category: values.category,
+        format: values.format ?? 'Físico',
         description: values.description,
         coverUrl: values.coverUrl,
         referenceUrl: values.referenceUrl,
@@ -1479,11 +1504,12 @@ export default function App() {
         kindleStatus: '',
         physicalNote: '',
         chapters: values.chapters,
-        readingStatus: 'Não iniciado',
-        pagesRead: null,
-        chaptersCompleted: 0,
-        startedAt: null,
-        completedAt: null,
+        readingStatus: values.readingStatus ?? 'Não iniciado',
+        pagesRead: values.pagesRead ?? null,
+        chaptersCompleted: values.chaptersCompleted ?? 0,
+        startedAt:
+          values.readingStatus === 'Em andamento' || values.readingStatus === 'Concluído' ? todayISO() : null,
+        completedAt: values.readingStatus === 'Concluído' ? todayISO() : null,
         readingHistory: [],
         favorite: false,
         archived: false,
@@ -1559,6 +1585,7 @@ export default function App() {
         totalPages: values.totalPages,
         language: values.language,
         category: values.category,
+        format: values.format ?? existing?.format ?? book.format ?? 'Físico',
         description: values.description,
         coverUrl: values.coverUrl,
         referenceUrl: values.referenceUrl,
@@ -1568,11 +1595,18 @@ export default function App() {
         kindleStatus: existing?.kindleStatus ?? book.kindleStatus ?? '',
         physicalNote: existing?.physicalNote ?? book.physicalNote ?? '',
         chapters: values.chapters,
-        readingStatus: existing?.readingStatus ?? book.readingStatus,
-        pagesRead: existing?.pagesRead ?? book.pagesRead,
-        chaptersCompleted: existing?.chaptersCompleted ?? book.chaptersCompleted,
-        startedAt: existing?.startedAt ?? book.startedAt,
-        completedAt: existing?.completedAt ?? book.completedAt,
+        readingStatus: values.readingStatus ?? existing?.readingStatus ?? book.readingStatus,
+        pagesRead: values.pagesRead !== undefined ? values.pagesRead : (existing?.pagesRead ?? book.pagesRead),
+        chaptersCompleted:
+          values.chaptersCompleted !== undefined
+            ? values.chaptersCompleted
+            : (existing?.chaptersCompleted ?? book.chaptersCompleted),
+        startedAt:
+          existing?.startedAt ??
+          book.startedAt ??
+          (values.readingStatus === 'Em andamento' || values.readingStatus === 'Concluído' ? todayISO() : null),
+        completedAt:
+          values.readingStatus === 'Concluído' ? (existing?.completedAt ?? todayISO()) : (existing?.completedAt ?? book.completedAt),
         readingHistory: existing?.readingHistory ?? book.readingHistory,
         favorite: existing?.favorite ?? book.favorite,
         archived: existing?.archived ?? book.archived,
@@ -1627,6 +1661,7 @@ export default function App() {
         totalPages: existing?.totalPages ?? book.totalPages,
         language: existing?.language ?? book.language,
         category: existing?.category ?? book.category,
+        format: existing?.format ?? book.format ?? 'Físico',
         description: existing?.description ?? book.description,
         coverUrl: existing?.coverUrl ?? book.coverUrl,
         referenceUrl: existing?.referenceUrl ?? book.referenceUrl,
@@ -1729,6 +1764,7 @@ export default function App() {
         totalPages: existing?.totalPages ?? book.totalPages,
         language: existing?.language ?? book.language,
         category: existing?.category ?? book.category,
+        format: existing?.format ?? book.format ?? 'Físico',
         description: existing?.description ?? book.description,
         coverUrl: existing?.coverUrl ?? book.coverUrl,
         referenceUrl: existing?.referenceUrl ?? book.referenceUrl,
@@ -1976,14 +2012,23 @@ export default function App() {
       const existing = await db.favorites.get(key);
       if (existing) {
         await db.favorites.delete(key);
+        await enqueueSyncOutbox(scope, 'favorite', `${item.kind}:${item.targetId}`, 'delete');
         setToast('Removido dos favoritos.');
       } else {
-        await db.favorites.put({ ...item, key, scope, createdAt: new Date().toISOString() });
+        const nextFav: FavoriteItem = { ...item, key, scope, createdAt: new Date().toISOString() };
+        await db.favorites.put(nextFav);
+        await enqueueSyncOutbox({
+          scope,
+          entityType: 'favorite',
+          entityId: `${item.kind}:${item.targetId}`,
+          payload: nextFav as unknown as Record<string, unknown>,
+        });
         setToast('Adicionado aos favoritos.');
       }
       await refreshAllData();
+      scheduleAutoSync();
     },
-    [scope, refreshAllData],
+    [scope, refreshAllData, scheduleAutoSync],
   );
 
   // Open Reading Mode (supports BOTH official 2027 lessons AND custom multi-year lessons!)
@@ -2534,6 +2579,10 @@ export default function App() {
               onOpenLessonReader={id => openReader('lesson', id)}
               onOpenDevotionalReader={id => openReader('devotional', id)}
               onToggleDevotional={(id, completed) => void update('devotional', id, { completed })}
+              onQuickNewBook={() => setQuickBookModalOpen(true)}
+              onQuickNewSubject={() => setQuickSubjectModalOpen(true)}
+              onQuickNewLesson={() => setNewLessonModalOpen(true)}
+              onQuickNewAssignment={() => setNewAssignmentModalOpen(true)}
             />
           )}
 
@@ -2701,9 +2750,11 @@ export default function App() {
               flashcards={flashcards}
               availableDisciplines={activeDisciplineNames}
               onCreate={async (front, back, discipline) => {
-                await db.flashcards.put({
-                  id: `fc-${Date.now()}`,
+                const id = `fc-${Date.now()}`;
+                const card: FlashcardRecord = {
+                  id,
                   scope,
+                  academicPlanId: activePlan.id,
                   front,
                   back,
                   discipline,
@@ -2712,9 +2763,12 @@ export default function App() {
                   easeFactor: 2.5,
                   dueDate: todayISO(),
                   updatedAt: new Date().toISOString(),
-                });
+                };
+                await db.flashcards.put(card);
+                await enqueueSyncOutbox(scope, 'flashcard', id, 'upsert', activePlan.id);
                 await refreshAllData();
                 setToast('Flashcard criado.');
+                scheduleAutoSync();
               }}
               onReview={async (card, quality: Sm2Quality) => {
                 const next = calculateSm2Review(card, quality, todayISO());
@@ -2723,13 +2777,17 @@ export default function App() {
                   ...next,
                   updatedAt: new Date().toISOString(),
                 });
+                await enqueueSyncOutbox(scope, 'flashcard', card.id, 'upsert', card.academicPlanId ?? activePlan.id);
                 await refreshAllData();
                 setToast(`Próxima revisão agendada para ${formatDate(next.dueDate)}.`);
+                scheduleAutoSync();
               }}
               onDelete={async id => {
                 await db.flashcards.delete(id);
+                await enqueueSyncOutbox(scope, 'flashcard', id, 'delete', activePlan.id);
                 await refreshAllData();
                 setToast('Flashcard excluído.');
+                scheduleAutoSync();
               }}
             />
           )}
@@ -2759,8 +2817,9 @@ export default function App() {
               availableDisciplines={activeDisciplineNames}
               initialDiscipline={pomodoroDiscipline}
               onLogSession={async (minutes, discipline, mode) => {
+                const id = `sess-${Date.now()}`;
                 await db.studySessions.put({
-                  id: `sess-${Date.now()}`,
+                  id,
                   scope,
                   academicPlanId: activePlan.id,
                   date: todayISO(),
@@ -2769,8 +2828,10 @@ export default function App() {
                   discipline,
                   completedAt: new Date().toISOString(),
                 });
+                await enqueueSyncOutbox(scope, 'study_session', id, 'upsert', activePlan.id);
                 await refreshAllData();
                 setToast(`Sessão de ${minutes} min registrada em ${activePlan.title}.`);
+                scheduleAutoSync();
               }}
             />
           )}
@@ -2781,25 +2842,33 @@ export default function App() {
               availableDisciplines={activeDisciplineNames}
               initialDraft={noteDraft}
               onSaveNote={async (payload, existingId) => {
+                const id = existingId ?? `note-${Date.now()}`;
                 await db.notes.put({
                   ...payload,
-                  id: existingId ?? `note-${Date.now()}`,
+                  id,
                   scope,
+                  academicPlanId: activePlan.id,
                   updatedAt: new Date().toISOString(),
                 });
+                await enqueueSyncOutbox(scope, 'note', id, 'upsert', activePlan.id);
                 setNoteDraft(null);
                 await refreshAllData();
                 setToast('Anotação salva no Caderno Teológico.');
+                scheduleAutoSync();
               }}
               onDeleteNote={async id => {
                 await db.notes.delete(id);
+                await enqueueSyncOutbox(scope, 'note', id, 'delete', activePlan.id);
                 await refreshAllData();
                 setToast('Anotação excluída.');
+                scheduleAutoSync();
               }}
               onConvertToFlashcard={async note => {
+                const id = `fc-${Date.now()}`;
                 await db.flashcards.put({
-                  id: `fc-${Date.now()}`,
+                  id,
                   scope,
+                  academicPlanId: activePlan.id,
                   front: `${note.title}${note.scriptureRef ? ` (${note.scriptureRef})` : ''}`,
                   back: note.content,
                   discipline: note.discipline,
@@ -2809,8 +2878,10 @@ export default function App() {
                   dueDate: todayISO(),
                   updatedAt: new Date().toISOString(),
                 });
+                await enqueueSyncOutbox(scope, 'flashcard', id, 'upsert', activePlan.id);
                 await refreshAllData();
                 setToast('Flashcard criado a partir da anotação.');
+                scheduleAutoSync();
               }}
             />
           )}
@@ -2819,19 +2890,25 @@ export default function App() {
             <JournalPage
               entries={journal}
               onSaveEntry={async entry => {
+                const id = `journal-${Date.now()}`;
                 await db.journal.put({
                   ...entry,
-                  id: `journal-${Date.now()}`,
+                  id,
                   scope,
+                  academicPlanId: activePlan.id,
                   updatedAt: new Date().toISOString(),
                 });
+                await enqueueSyncOutbox(scope, 'devotional_journal', id, 'upsert', activePlan.id);
                 await refreshAllData();
                 setToast('Registro salvo no Diário Devocional.');
+                scheduleAutoSync();
               }}
               onDeleteEntry={async id => {
                 await db.journal.delete(id);
+                await enqueueSyncOutbox(scope, 'devotional_journal', id, 'delete', activePlan.id);
                 await refreshAllData();
                 setToast('Registro removido.');
+                scheduleAutoSync();
               }}
             />
           )}
@@ -2968,6 +3045,25 @@ export default function App() {
         })}
       </nav>
 
+      {/* RF01: Welcome & Google Sign-In Modal for first-visit unauthenticated users */}
+      <TheologyAuthWelcomeModal
+        open={
+          prefsHydrated &&
+          !authUser &&
+          !prefs.authPromptDismissed &&
+          page !== 'gallery' &&
+          !(typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('autostart') === '1')
+        }
+        cloudConfigured={cloudConfigured}
+        authLoading={authLoading}
+        authError={oauthErrorNotice}
+        onSignInGoogle={() => void handleSignInGoogle(false)}
+        onContinueOffline={() => {
+          setOauthErrorNotice('');
+          void updatePrefs({ authPromptDismissed: true });
+        }}
+      />
+
       {/* RF02: Interactive Cloud Sync & Google Auth Dialog */}
       <TheologySyncDialog
         open={syncDialogOpen}
@@ -2988,6 +3084,29 @@ export default function App() {
         onSyncNow={() => void performSync()}
         onMigrateGuest={strategy => void handleMigrateGuest(strategy)}
         onUpdatePrefs={patch => void updatePrefs(patch)}
+      />
+
+      {/* RF04/RF05: Global Quick Modals for New Book & New Subject from Home Shortcuts */}
+      <TheologyBookForm
+        open={quickBookModalOpen}
+        onClose={() => setQuickBookModalOpen(false)}
+        initial={null}
+        existingCatalog={catalogBooks}
+        subjects={planSubjects.filter(s => s.status !== 'archived')}
+        onSubmit={values => {
+          void handleCreateBook(values).then(() => setQuickBookModalOpen(false));
+        }}
+      />
+
+      <TheologySubjectForm
+        open={quickSubjectModalOpen}
+        onClose={() => setQuickSubjectModalOpen(false)}
+        initial={null}
+        plans={plans}
+        defaultPlanId={activePlan.id}
+        onSubmit={values => {
+          void handleCreateSubject(values).then(() => setQuickSubjectModalOpen(false));
+        }}
       />
 
       {/* RF07: Global Quick Modals for New Lesson & New Assignment */}

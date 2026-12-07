@@ -1,6 +1,8 @@
 package br.com.planoteologico2027.feature.settings
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -10,19 +12,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -31,11 +41,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import br.com.planoteologico2027.core.designsystem.PlanoSpacing
 import br.com.planoteologico2027.core.designsystem.PlanoTheme
+import br.com.planoteologico2027.core.model.GoogleIdentitySummary
 import br.com.planoteologico2027.core.model.ReadingTheme
 import br.com.planoteologico2027.core.model.StudentOnboardingProfile
 import br.com.planoteologico2027.core.model.ThemeMode
@@ -44,6 +60,7 @@ import br.com.planoteologico2027.core.ui.TheologyButton
 import br.com.planoteologico2027.core.ui.TheologyButtonVariant
 import br.com.planoteologico2027.core.ui.TheologyCard
 import br.com.planoteologico2027.core.ui.TheologyFilterChip
+import br.com.planoteologico2027.core.ui.TheologyGoogleSignInButton
 import br.com.planoteologico2027.core.ui.TheologyTextField
 
 @Composable
@@ -52,7 +69,20 @@ fun OnboardingRoute(
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val initialPrefs = (state as? UiState.Success)?.data?.preferences
+    val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val successData = (state as? UiState.Success)?.data
+    val initialPrefs = successData?.preferences
+    val isServerConfigured = initialPrefs != null &&
+        initialPrefs.supabaseUrl.startsWith("https://", ignoreCase = true) &&
+        initialPrefs.supabaseAnonKey.isNotBlank()
+
+    LaunchedEffect(feedback) {
+        val msg = feedback ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.consumeFeedback()
+    }
 
     OnboardingScreen(
         initialPrefs = initialPrefs,
@@ -65,7 +95,12 @@ fun OnboardingRoute(
                 enableStudyReminder = enableStudyReminder
             )
             onFinished()
-        }
+        },
+        accountIdentity = successData?.accountIdentity,
+        isServerConfigured = isServerConfigured,
+        isAuthBusy = successData?.isAuthBusy ?: false,
+        snackbarHostState = snackbarHostState,
+        onSignInWithGoogle = { viewModel.signInWithGoogle(context) }
     )
 }
 
@@ -80,11 +115,20 @@ fun OnboardingScreen(
         enableDevotionalReminder: Boolean,
         enableStudyReminder: Boolean
     ) -> Unit,
-    initialStep: Int = 0
+    initialStep: Int = 0,
+    accountIdentity: GoogleIdentitySummary? = null,
+    isServerConfigured: Boolean = false,
+    isAuthBusy: Boolean = false,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    onSignInWithGoogle: () -> Unit = {}
 ) {
     var step by remember(initialStep) { mutableIntStateOf(initialStep) }
-    var displayName by remember(initialPrefs) {
-        mutableStateOf(initialPrefs?.onboardingProfile?.displayName.orEmpty())
+    var displayName by remember(initialPrefs, accountIdentity) {
+        mutableStateOf(
+            initialPrefs?.onboardingProfile?.displayName?.ifBlank {
+                accountIdentity?.fullName.orEmpty()
+            }.orEmpty()
+        )
     }
     var learningGoal by remember(initialPrefs) {
         mutableStateOf(initialPrefs?.onboardingProfile?.learningGoal ?: "Formação teológica sólida em 2027")
@@ -113,11 +157,14 @@ fun OnboardingScreen(
 
     val dayLabels = listOf(1 to "Seg", 2 to "Ter", 3 to "Qua", 4 to "Qui", 5 to "Sex", 6 to "Sáb", 7 to "Dom")
 
-    Scaffold { padding ->
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { padding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .imePadding(),
             contentPadding = PaddingValues(PlanoSpacing.lg),
             verticalArrangement = Arrangement.spacedBy(PlanoSpacing.md)
         ) {
@@ -128,7 +175,7 @@ fun OnboardingScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "PLANO TEOLÓGICO 2027 · PASSO ${step + 1} DE 3",
+                        text = "PLANO TEOLÓGICO · PASSO ${step + 1} DE 3",
                         style = MaterialTheme.typography.labelSmall,
                         color = PlanoTheme.extendedColors.goldAccent
                     )
@@ -164,13 +211,88 @@ fun OnboardingScreen(
             when (step) {
                 0 -> {
                     item {
-                        Text("Personalize sua jornada teológica", style = MaterialTheme.typography.headlineMedium)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Funciona 100% offline. Você poderá editar estas preferências a qualquer momento nas Configurações.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .semantics { contentDescription = "Marca Plano Teológico" },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "PT",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Bem-vindo ao Plano Teológico",
+                                    style = MaterialTheme.typography.headlineSmall
+                                )
+                                Text(
+                                    text = "Sua formação teológica estruturada, offline e sincronizada.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        TheologyCard(highlighted = true) {
+                            Column(verticalArrangement = Arrangement.spacedBy(PlanoSpacing.sm)) {
+                                if (accountIdentity != null) {
+                                    Text(
+                                        text = "Conta conectada: ${accountIdentity.email}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = PlanoTheme.extendedColors.success
+                                    )
+                                    Text(
+                                        text = "Seus planos, livros e progresso ficarão sincronizados automaticamente entre celular e computador.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Entre com sua conta Google",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Salve seus planos anuais, livros e progresso na nuvem sem criar novas senhas. Se preferir, comece agora 100% offline.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    TheologyGoogleSignInButton(
+                                        label = "Entrar com Google",
+                                        enabled = isServerConfigured,
+                                        loading = isAuthBusy,
+                                        onClick = onSignInWithGoogle
+                                    )
+                                    OutlinedButton(
+                                        onClick = { step = 1 },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = PlanoSpacing.minTouchTarget)
+                                    ) {
+                                        Text("Continuar sem conta (modo offline)")
+                                    }
+                                    Text(
+                                        text = if (isServerConfigured) {
+                                            "Privacidade garantida: solicitamos apenas nome, foto e e-mail. Nunca acessamos Gmail ou Drive."
+                                        } else {
+                                            "Modo offline ativo neste build. Você poderá conectar sua conta Google assim que a sincronização estiver habilitada."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                     item {
                         TheologyCard {
@@ -184,7 +306,7 @@ fun OnboardingScreen(
                             TheologyTextField(
                                 value = learningGoal,
                                 onValueChange = { learningGoal = it },
-                                label = "Seu objetivo principal em 2027",
+                                label = "Seu objetivo principal de estudos",
                                 singleLine = false,
                                 minLines = 2
                             )

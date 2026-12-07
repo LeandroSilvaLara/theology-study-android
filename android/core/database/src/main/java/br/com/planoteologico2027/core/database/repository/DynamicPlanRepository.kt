@@ -225,6 +225,18 @@ class DynamicPlanRepository @Inject constructor(
             clonedAssignments = clonedAssignments
         )
         enqueueOutbox("academic_plan", newPlan.id, json.encodeToString(newPlan.toDomain()), 1, false, now)
+        clonedSubjects.forEach { subj ->
+            enqueueOutbox("subject", subj.id, json.encodeToString(subj.toDomain()), 1, false, now)
+        }
+        clonedLinks.forEach { link ->
+            enqueueOutbox("subject_book", link.id, json.encodeToString(link.toDomain()), 1, false, now)
+        }
+        clonedLessons.forEach { lesson ->
+            enqueueOutbox("custom_lesson", lesson.id, json.encodeToString(lesson.toDomain()), 1, false, now)
+        }
+        clonedAssignments.forEach { item ->
+            enqueueOutbox("custom_assignment", item.id, json.encodeToString(item.toDomain()), 1, false, now)
+        }
         return newPlan.toDomain()
     }
 
@@ -272,6 +284,14 @@ class DynamicPlanRepository @Inject constructor(
         return finalBook
     }
 
+    suspend fun deleteCustomBook(bookId: String) {
+        val now = System.currentTimeMillis()
+        val existing = dynamicPlanDao.getCustomBookByIdIncludingDeleted(bookId)
+        val nextVersion = (existing?.version ?: 1) + 1
+        dynamicPlanDao.softDeleteCustomBook(bookId, now)
+        enqueueOutbox("custom_book", bookId, "{}", nextVersion, true, now)
+    }
+
     suspend fun saveSubjectBookLink(link: SubjectBookLink): SubjectBookLink {
         val now = System.currentTimeMillis()
         val finalLink = link.copy(
@@ -310,6 +330,9 @@ class DynamicPlanRepository @Inject constructor(
     suspend fun toggleCustomLessonCompleted(lessonId: String, completed: Boolean) {
         val now = System.currentTimeMillis()
         dynamicPlanDao.setCustomLessonCompleted(lessonId, completed, now)
+        dynamicPlanDao.getCustomLessonById(lessonId)?.let { updated ->
+            enqueueOutbox("custom_lesson", updated.id, json.encodeToString(updated.toDomain()), updated.version, false, now)
+        }
     }
 
     suspend fun saveCustomAssignment(assignment: CustomAssignment): CustomAssignment {
@@ -453,6 +476,7 @@ private fun CustomBookEntity.toDomain() = CustomBook(
     coverUrl = coverUrl,
     referenceUrl = referenceUrl,
     personalNotes = personalNotes,
+    bookFormat = bookFormat,
     status = status,
     isFavorite = isFavorite,
     isArchived = isArchived,
@@ -482,6 +506,7 @@ private fun CustomBook.toEntity() = CustomBookEntity(
     coverUrl = coverUrl,
     referenceUrl = referenceUrl,
     personalNotes = personalNotes,
+    bookFormat = bookFormat,
     status = status,
     isFavorite = isFavorite,
     isArchived = isArchived,

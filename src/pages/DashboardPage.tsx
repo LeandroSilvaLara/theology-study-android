@@ -13,6 +13,7 @@ import {
   Layers,
   LibraryBig,
   Play,
+  Plus,
   Repeat,
   Timer,
 } from 'lucide-react';
@@ -121,6 +122,10 @@ export function DashboardPage({
   onOpenLessonReader,
   onOpenDevotionalReader,
   onToggleDevotional,
+  onQuickNewBook,
+  onQuickNewSubject,
+  onQuickNewLesson,
+  onQuickNewAssignment,
 }: {
   activePlan: AcademicPlanRecord;
   planSubjects: SubjectRecord[];
@@ -139,6 +144,10 @@ export function DashboardPage({
   onOpenLessonReader: (lessonId: string) => void;
   onOpenDevotionalReader: (devId: string) => void;
   onToggleDevotional: (devId: string, completed: boolean) => void;
+  onQuickNewBook?: () => void;
+  onQuickNewSubject?: () => void;
+  onQuickNewLesson?: () => void;
+  onQuickNewAssignment?: () => void;
 }) {
   const [period, setPeriod] = useState<ChartPeriod>('year');
   const today = todayISO();
@@ -307,6 +316,48 @@ export function DashboardPage({
         }
         onOpenAnalytics={() => onNavigate('analytics')}
       />
+
+      {/* Quick Action Shortcuts (Mobile & Desktop 1-click access) */}
+      {(onQuickNewBook || onQuickNewSubject || onQuickNewLesson || onQuickNewAssignment) && (
+        <section
+          aria-label="Atalhos rápidos de criação"
+          data-testid="home-quick-actions"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 8,
+            padding: '10px 14px',
+            borderRadius: 14,
+            background: 'var(--ds-surface)',
+            border: '1px solid var(--ds-border-subtle)',
+          }}
+        >
+          <span className="th-eyebrow" style={{ marginRight: 4 }}>
+            ATALHOS RÁPIDOS
+          </span>
+          {onQuickNewBook && (
+            <TheologyOutlinedButton size="sm" icon={<Plus size={14} />} data-testid="quick-new-book" onClick={onQuickNewBook}>
+              Novo livro
+            </TheologyOutlinedButton>
+          )}
+          {onQuickNewSubject && (
+            <TheologyOutlinedButton size="sm" icon={<Plus size={14} />} data-testid="quick-new-subject" onClick={onQuickNewSubject}>
+              Nova disciplina
+            </TheologyOutlinedButton>
+          )}
+          {onQuickNewLesson && (
+            <TheologyOutlinedButton size="sm" icon={<Plus size={14} />} data-testid="quick-new-lesson" onClick={onQuickNewLesson}>
+              Nova aula
+            </TheologyOutlinedButton>
+          )}
+          {onQuickNewAssignment && (
+            <TheologyOutlinedButton size="sm" icon={<Plus size={14} />} data-testid="quick-new-assignment" onClick={onQuickNewAssignment}>
+              Nova avaliação
+            </TheologyOutlinedButton>
+          )}
+        </section>
+      )}
 
       {/* Helpful empty-plan guidance when user creates a brand new custom plan */}
       {planLessons.length === 0 && (

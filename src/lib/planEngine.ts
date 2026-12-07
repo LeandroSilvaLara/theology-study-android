@@ -11,6 +11,7 @@
 import {
   OFFICIAL_PLAN_2027_ID,
   type AcademicPlanRecord,
+  type BookFormat,
   type BookRecord,
   type CustomAssignmentRecord,
   type CustomLessonRecord,
@@ -179,6 +180,7 @@ export function computeBookReadingPercent(book: {
   explicitProgressPercent?: number | null;
 }): number | null {
   if (book.readingStatus === 'Concluído') return 100;
+  if (book.readingStatus === 'Lista de desejos') return 0;
   if (
     book.totalPages !== null &&
     book.totalPages !== undefined &&
@@ -486,6 +488,7 @@ export interface UnifiedBookItem {
   totalPages: number | null;
   language: string;
   category: string;
+  format: BookFormat;
   disciplineLabel: string;
   description: string;
   coverUrl: string;
@@ -584,6 +587,7 @@ export function buildUnifiedLibraryCatalog(params: {
       totalPages: ov?.totalPages ?? null,
       language: ov?.language || 'Português',
       category: ov?.category || String(raw['Função no percurso'] ?? raw['Categoria'] ?? 'Bibliografia oficial'),
+      format: ov?.format ?? 'Físico',
       disciplineLabel: String(raw['Matéria'] ?? ''),
       description:
         ov?.description ||
@@ -640,6 +644,7 @@ export function buildUnifiedLibraryCatalog(params: {
       totalPages: b.totalPages,
       language: b.language,
       category: b.category || 'Obra pessoal',
+      format: b.format ?? 'Físico',
       disciplineLabel: b.category || 'Biblioteca pessoal',
       description: b.description,
       coverUrl: b.coverUrl,

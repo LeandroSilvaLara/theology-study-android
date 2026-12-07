@@ -368,4 +368,15 @@ object PlanoMigrations {
             db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_assignments_dateIso ON custom_assignments(dateIso)")
         }
     }
+
+    /**
+     * Migração não-destrutiva v3 -> v4:
+     * Adiciona o formato do livro pessoal (Físico, Digital, Kindle) em `custom_books`
+     * preservando integralmente todos os livros, planos e registros existentes.
+     */
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE custom_books ADD COLUMN bookFormat TEXT NOT NULL DEFAULT 'Físico'")
+        }
+    }
 }

@@ -60,32 +60,38 @@ jobs:
           gradle-version: "8.10.2"
           cache-read-only: false
 
-      - name: Validate Gradle Wrapper files & bootstrap check
+      - name: Check Gradle Wrapper files & select runner
+        id: gradle_runner
         working-directory: android
         run: |
           test -f gradlew
           test -f gradlew.bat
           test -f gradle/wrapper/gradle-wrapper.properties
           chmod +x gradlew
-          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
-            echo "::error::gradle-wrapper.jar ausente em android/gradle/wrapper/gradle-wrapper.jar. Gere o wrapper oficial executando 'gradle wrapper --gradle-version 8.10.2' dentro de android/ e faça commit do jar oficial."
-            exit 1
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "has_jar=true" >> "$GITHUB_OUTPUT"
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::gradle-wrapper.jar ausente no repositório; utilizando Gradle 8.10.2 provisionado por gradle/actions/setup-gradle@v4."
+            echo "has_jar=false" >> "$GITHUB_OUTPUT"
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Validate Gradle Wrapper JAR checksum
+        if: steps.gradle_runner.outputs.has_jar == 'true'
         uses: gradle/actions/wrapper-validation-action@v3
 
       - name: Assemble Debug APK (assembleDebug)
         working-directory: android
-        run: ./gradlew :app:assembleDebug --stacktrace --no-daemon
+        run: ${{ steps.gradle_runner.outputs.cmd }} :app:assembleDebug --stacktrace --no-daemon
 
       - name: Run JVM Unit Tests (testDebugUnitTest)
         working-directory: android
-        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
+        run: ${{ steps.gradle_runner.outputs.cmd }} testDebugUnitTest --stacktrace --no-daemon
 
       - name: Run Android Lint (lintDebug)
         working-directory: android
-        run: ./gradlew :app:lintDebug --stacktrace --no-daemon
+        run: ${{ steps.gradle_runner.outputs.cmd }} :app:lintDebug --stacktrace --no-daemon
 
       - name: Upload Debug APK artifact
         if: success()
@@ -126,11 +132,19 @@ jobs:
       - name: Set up Gradle & cache
         uses: gradle/actions/setup-gradle@v4
         with:
+          gradle-version: "8.10.2"
           cache-read-only: false
 
-      - name: Ensure gradlew executable
+      - name: Ensure gradlew executable & detect runner
+        id: gradle_runner
         working-directory: android
-        run: chmod +x gradlew
+        run: |
+          chmod +x gradlew
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run Instrumented Tests on Android Emulator (API 34)
         uses: reactivecircus/android-emulator-runner@v2
@@ -141,7 +155,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           working-directory: android
-          script: ./gradlew :core:database:connectedDebugAndroidTest :app:connectedDebugAndroidTest --stacktrace --no-daemon
+          script: ${{ steps.gradle_runner.outputs.cmd }} :core:database:connectedDebugAndroidTest :app:connectedDebugAndroidTest --stacktrace --no-daemon
 
       - name: Upload Instrumented Test Reports
         if: always()

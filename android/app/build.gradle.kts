@@ -21,6 +21,30 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        val keystorePath = (project.findProperty("ANDROID_KEYSTORE_PATH") as? String
+            ?: System.getenv("ANDROID_KEYSTORE_PATH")
+            ?: "").trim()
+        val keystorePassword = (project.findProperty("ANDROID_KEYSTORE_PASSWORD") as? String
+            ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            ?: "").trim()
+        val keyAliasValue = (project.findProperty("ANDROID_KEY_ALIAS") as? String
+            ?: System.getenv("ANDROID_KEY_ALIAS")
+            ?: "").trim()
+        val keyPasswordValue = (project.findProperty("ANDROID_KEY_PASSWORD") as? String
+            ?: System.getenv("ANDROID_KEY_PASSWORD")
+            ?: "").trim()
+
+        if (keystorePath.isNotEmpty() && keystorePassword.isNotEmpty() && keyAliasValue.isNotEmpty() && keyPasswordValue.isNotEmpty()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = keystorePassword
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -29,6 +53,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfigs.findByName("release")?.let { releaseSigning ->
+                signingConfig = releaseSigning
+            }
         }
     }
 

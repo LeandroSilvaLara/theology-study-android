@@ -69,13 +69,17 @@ data class DynamicSubject(
 
 enum class CustomBookStatus(val code: String, val label: String) {
     NOT_STARTED("not_started", "Não iniciado"),
-    READING("reading", "Em leitura"),
+    READING("reading", "Em andamento"),
     COMPLETED("completed", "Concluído"),
+    PAUSED("paused", "Pausado"),
+    WISHLIST("wishlist", "Lista de desejos"),
     ARCHIVED("archived", "Arquivado");
 
     companion object {
         fun fromCode(code: String): CustomBookStatus =
-            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: NOT_STARTED
+            entries.firstOrNull {
+                it.code.equals(code, ignoreCase = true) || it.label.equals(code, ignoreCase = true)
+            } ?: NOT_STARTED
     }
 }
 
@@ -98,6 +102,7 @@ data class CustomBook(
     val coverUrl: String = "",
     val referenceUrl: String = "",
     val personalNotes: String = "",
+    val bookFormat: String = "Físico",
     val status: String = CustomBookStatus.NOT_STARTED.code,
     val isFavorite: Boolean = false,
     val isArchived: Boolean = false,
@@ -113,6 +118,7 @@ data class CustomBook(
      */
     val readingProgressPercent: Int?
         get() = when {
+            status == CustomBookStatus.WISHLIST.code -> 0
             totalPages != null && totalPages > 0 && pagesRead != null ->
                 ((pagesRead.coerceIn(0, totalPages).toDouble() / totalPages.toDouble()) * 100.0).toInt()
             totalChapters != null && totalChapters > 0 && chaptersRead != null ->

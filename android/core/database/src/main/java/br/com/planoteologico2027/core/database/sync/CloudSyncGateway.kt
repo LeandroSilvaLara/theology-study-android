@@ -1,8 +1,13 @@
 package br.com.planoteologico2027.core.database.sync
 
+import br.com.planoteologico2027.core.database.dao.DynamicPlanDao
 import br.com.planoteologico2027.core.database.dao.EdTechDao
 import br.com.planoteologico2027.core.database.dao.UserProgressDao
+import br.com.planoteologico2027.core.database.entity.AcademicPlanEntity
 import br.com.planoteologico2027.core.database.entity.AssignmentProgressEntity
+import br.com.planoteologico2027.core.database.entity.CustomAssignmentEntity
+import br.com.planoteologico2027.core.database.entity.CustomBookEntity
+import br.com.planoteologico2027.core.database.entity.CustomLessonEntity
 import br.com.planoteologico2027.core.database.entity.DevotionalJournalEntity
 import br.com.planoteologico2027.core.database.entity.DevotionalProgressEntity
 import br.com.planoteologico2027.core.database.entity.FlashcardEntity
@@ -10,6 +15,9 @@ import br.com.planoteologico2027.core.database.entity.LessonProgressEntity
 import br.com.planoteologico2027.core.database.entity.PersonalNoteEntity
 import br.com.planoteologico2027.core.database.entity.PersonalRescheduleEntity
 import br.com.planoteologico2027.core.database.entity.StudySessionEntity
+import br.com.planoteologico2027.core.database.entity.SubjectBookCrossRefEntity
+import br.com.planoteologico2027.core.database.entity.SubjectEntity
+import br.com.planoteologico2027.core.database.entity.SyncQueueEntity
 import br.com.planoteologico2027.core.database.preferences.UserPreferencesDataStore
 import br.com.planoteologico2027.core.model.AssignmentStatus
 import br.com.planoteologico2027.core.model.BackupAssignmentProgressDto
@@ -21,9 +29,11 @@ import br.com.planoteologico2027.core.model.BackupPersonalNoteDto
 import br.com.planoteologico2027.core.model.BackupRescheduleDto
 import br.com.planoteologico2027.core.model.BackupStudySessionDto
 import br.com.planoteologico2027.core.model.CloudSyncState
+import br.com.planoteologico2027.core.model.CustomBookStatus
 import br.com.planoteologico2027.core.model.GoogleIdentitySummary
 import br.com.planoteologico2027.core.model.LessonStatus
 import br.com.planoteologico2027.core.model.NoteEntityType
+import br.com.planoteologico2027.core.model.OFFICIAL_PLAN_2027_ID
 import br.com.planoteologico2027.core.model.ReadingStatus
 import br.com.planoteologico2027.core.model.SyncPrivacyPreferences
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +79,132 @@ data class RemoteUserProgressRow(
     val payload: JsonElement,
     val version: Int = 1,
     @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
+data class RemoteAcademicPlanRow(
+    val id: String,
+    @SerialName("user_id") val userId: String,
+    val year: Int = 2027,
+    val title: String = "Plano Teológico",
+    val description: String = "",
+    @SerialName("start_date") val startDate: String = "2027-01-01",
+    @SerialName("end_date") val endDate: String = "2027-12-31",
+    val origin: String = "empty",
+    @SerialName("source_plan_id") val sourcePlanId: String? = null,
+    val status: String = "active",
+    @SerialName("include_official_devotionals") val includeOfficialDevotionals: Boolean = true,
+    val version: Int = 1,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
+data class RemoteSubjectRow(
+    val id: String,
+    @SerialName("user_id") val userId: String,
+    @SerialName("academic_plan_id") val academicPlanId: String,
+    val name: String,
+    val description: String = "",
+    @SerialName("planned_hours") val plannedHours: Int? = null,
+    val color: String = "#5275C8",
+    @SerialName("icon_key") val iconKey: String = "book",
+    @SerialName("sort_order") val sortOrder: Int = 0,
+    val origin: String = "custom",
+    val status: String = "active",
+    val version: Int = 1,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
+data class RemoteBookRow(
+    val id: String,
+    @SerialName("user_id") val userId: String,
+    val title: String,
+    val author: String,
+    val publisher: String = "",
+    val edition: String = "",
+    @SerialName("publication_year") val publicationYear: Int? = null,
+    val isbn: String = "",
+    @SerialName("total_pages") val totalPages: Int? = null,
+    val language: String = "Português",
+    val category: String = "Teologia",
+    val description: String = "",
+    @SerialName("cover_url") val coverUrl: String = "",
+    @SerialName("reference_url") val referenceUrl: String = "",
+    val notes: String = "",
+    @SerialName("book_format") val bookFormat: String = "Físico",
+    @SerialName("reading_status") val readingStatus: String = "Não iniciado",
+    @SerialName("pages_read") val pagesRead: Int? = null,
+    @SerialName("chapters_completed") val chaptersCompleted: Int = 0,
+    val favorite: Boolean = false,
+    val archived: Boolean = false,
+    val origin: String = "custom",
+    @SerialName("official_book_id") val officialBookId: String? = null,
+    val version: Int = 1,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
+data class RemoteSubjectBookRow(
+    val id: String,
+    @SerialName("user_id") val userId: String,
+    @SerialName("academic_plan_id") val academicPlanId: String,
+    @SerialName("subject_id") val subjectId: String,
+    @SerialName("book_id") val bookId: String,
+    @SerialName("reading_order") val readingOrder: Int = 1,
+    val priority: String = "media",
+    @SerialName("reading_type") val readingType: String = "obrigatoria",
+    @SerialName("prescribed_chapters") val prescribedChapters: String = "",
+    @SerialName("prescribed_pages") val prescribedPages: String = "",
+    @SerialName("due_date") val dueDate: String? = null,
+    @SerialName("academic_notes") val academicNotes: String = "",
+    @SerialName("reading_goal") val readingGoal: String = "",
+    @SerialName("prescribed_progress_percent") val prescribedProgressPercent: Int = 0,
+    val version: Int = 1,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
+data class RemoteCustomLessonRow(
+    val id: String,
+    @SerialName("user_id") val userId: String,
+    @SerialName("academic_plan_id") val academicPlanId: String,
+    @SerialName("subject_id") val subjectId: String,
+    @SerialName("discipline_name") val disciplineName: String,
+    val title: String,
+    @SerialName("lesson_date") val lessonDate: String? = null,
+    @SerialName("duration_minutes") val durationMinutes: Int = 90,
+    @SerialName("lesson_type") val lessonType: String = "Aula",
+    val description: String = "",
+    @SerialName("prescribed_reading") val prescribedReading: String = "",
+    val version: Int = 1,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
+data class RemoteCustomAssignmentRow(
+    val id: String,
+    @SerialName("user_id") val userId: String,
+    @SerialName("academic_plan_id") val academicPlanId: String,
+    @SerialName("subject_id") val subjectId: String,
+    @SerialName("discipline_name") val disciplineName: String,
+    val title: String,
+    @SerialName("due_date") val dueDate: String? = null,
+    val description: String = "",
+    val version: Int = 1,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
     @SerialName("updated_at") val updatedAt: String
 )
 
@@ -155,6 +291,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
     private val preferencesDataStore: UserPreferencesDataStore,
     private val userProgressDao: UserProgressDao,
     private val edTechDao: EdTechDao,
+    private val dynamicPlanDao: DynamicPlanDao,
     private val sessionStore: EncryptedSessionStore,
     private val httpClient: OkHttpClient
 ) : CloudSyncGateway {
@@ -187,7 +324,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
         val url = prefs.supabaseUrl.trim().trimEnd('/')
         val key = prefs.supabaseAnonKey.trim()
         require(url.startsWith("https://", ignoreCase = true) && key.isNotBlank()) {
-            "Sincronização em nuvem desativada: informe a URL HTTPS e a chave pública (anon key) do Supabase."
+            "Sincronização em nuvem indisponível neste build: modo offline ativo."
         }
         require(!key.contains("service_role", ignoreCase = true)) {
             "Chave service_role detectada e bloqueada por segurança."
@@ -370,43 +507,20 @@ class SupabaseCloudSyncGateway @Inject constructor(
         runSuspendCatching {
             val (baseUrl, anonKey) = requireValidConfig()
             val activeSession = ensureFreshSession(baseUrl, anonKey)
-                ?: throw IllegalStateException("Nenhuma sessão autenticada. Faça login na sua conta Supabase para sincronizar.")
+                ?: throw IllegalStateException("Nenhuma sessão autenticada. Entre com sua conta Google para sincronizar.")
 
             _syncState.value = CloudSyncState.Syncing
             val prefs = preferencesDataStore.preferences.first()
             val now = System.currentTimeMillis()
             val eligible = userProgressDao.getEligibleSyncItems(now)
+            val orderedEligible = eligible.sortedBy { outboxDependencyOrder(it.entityType) }
 
             var pushed = 0
-            for (item in eligible) {
+            for (item in orderedEligible) {
                 if (!TimestampConflictResolver.isAllowedToSync(item.entityType, item.isPrivateContent, prefs.syncPrivacy)) {
                     continue
                 }
-                val payloadElement = runCatching { json.parseToJsonElement(item.payloadJson) }
-                    .getOrElse { JsonObject(emptyMap()) }
-                val row = RemoteUserProgressRow(
-                    userId = activeSession.userId,
-                    entityType = item.entityType,
-                    entityId = item.entityId,
-                    payload = payloadElement,
-                    version = item.recordVersion,
-                    deletedAt = if (item.isDeleted) Instant.ofEpochMilli(item.updatedAtEpochMillis).toString() else null,
-                    updatedAt = Instant.ofEpochMilli(item.updatedAtEpochMillis).toString()
-                )
-                val body = json.encodeToString(listOf(row))
-                val pushRequest = Request.Builder()
-                    .url("$baseUrl/rest/v1/user_progress?on_conflict=user_id,entity_type,entity_id")
-                    .addHeader("apikey", anonKey)
-                    .addHeader("Authorization", "Bearer ${activeSession.accessToken}")
-                    .addHeader("Content-Type", "application/json")
-                    .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                    .post(body.toRequestBody(jsonMediaType))
-                    .build()
-
-                val pushSuccess = runSuspendCatching {
-                    httpClient.newCall(pushRequest).execute().use { it.isSuccessful }
-                }.getOrDefault(false)
-
+                val pushSuccess = pushOutboxItem(baseUrl, anonKey, activeSession, item)
                 if (pushSuccess) {
                     userProgressDao.markSynced(item.entityKey, System.currentTimeMillis())
                     pushed++
@@ -416,7 +530,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 }
             }
 
-            // Pull incremental baseado no cursor armazenado
+            // 1. Pull incremental de user_progress (aulas, devocionais, entregas, notas, sessões, flashcards, reagendamentos, diário)
             val cursor = sessionStore.loadLastSyncCursor()
             val pullUrl = buildString {
                 append("$baseUrl/rest/v1/user_progress?select=user_id,entity_type,entity_id,payload,version,deleted_at,updated_at")
@@ -427,29 +541,21 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 append("&order=updated_at.asc")
             }
 
-            val pullRequest = Request.Builder()
-                .url(pullUrl)
-                .addHeader("apikey", anonKey)
-                .addHeader("Authorization", "Bearer ${activeSession.accessToken}")
-                .get()
-                .build()
-
             var pulled = 0
             var latestCursor = cursor
-            httpClient.newCall(pullRequest).execute().use { response ->
-                val respBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val msg = extractErrorMessage(respBody, "Erro ao baixar registros remotos (${response.code}).")
-                    _syncState.value = CloudSyncState.Error(msg)
-                    throw IllegalStateException(msg)
-                }
+            executeGetJson(pullUrl, anonKey, activeSession.accessToken).let { respBody ->
                 val rows = json.decodeFromString<List<RemoteUserProgressRow>>(respBody)
                 for (row in rows) {
                     if (applyRemoteRow(row, activeSession.userId)) {
                         pulled++
                     }
-                    latestCursor = row.updatedAt
+                    latestCursor = maxIsoTimestamp(latestCursor, row.updatedAt)
                 }
+            }
+
+            // 2. Pull sincronizado das 6 tabelas normalizadas v3 (Web <-> Android parity)
+            pulled += pullDynamicTables(baseUrl, anonKey, activeSession, cursor) { ts ->
+                latestCursor = maxIsoTimestamp(latestCursor, ts)
             }
 
             if (!latestCursor.isNullOrBlank()) {
@@ -467,6 +573,498 @@ class SupabaseCloudSyncGateway @Inject constructor(
             }
         }
     }
+
+    private fun outboxDependencyOrder(entityType: String): Int = when (entityType) {
+        "academic_plan" -> 0
+        "subject" -> 1
+        "custom_book", "book" -> 2
+        "subject_book" -> 3
+        "custom_lesson", "custom_assignment" -> 4
+        else -> 5
+    }
+
+    private suspend fun pushOutboxItem(
+        baseUrl: String,
+        anonKey: String,
+        session: CloudAuthSession,
+        item: SyncQueueEntity
+    ): Boolean {
+        val updatedIso = Instant.ofEpochMilli(item.updatedAtEpochMillis).toString()
+        val deletedIso = if (item.isDeleted) updatedIso else null
+        return when (item.entityType) {
+            "academic_plan" -> {
+                val local = dynamicPlanDao.getPlanByIdIncludingDeleted(item.entityId)
+                val origin = when {
+                    item.entityId == OFFICIAL_PLAN_2027_ID -> "official_2027"
+                    local?.type == "duplicated" -> "duplicated"
+                    local?.type == "official" -> "official_2027"
+                    else -> "empty"
+                }
+                val row = RemoteAcademicPlanRow(
+                    id = item.entityId,
+                    userId = session.userId,
+                    year = local?.year ?: 2027,
+                    title = local?.title ?: "Plano Teológico",
+                    description = local?.description.orEmpty(),
+                    startDate = local?.startDateIso ?: "2027-01-01",
+                    endDate = local?.endDateIso ?: "2027-12-31",
+                    origin = origin,
+                    sourcePlanId = local?.sourcePlanId,
+                    status = if (local?.status == "archived") "archived" else "active",
+                    includeOfficialDevotionals = local?.includeDevotional ?: true,
+                    version = local?.version ?: item.recordVersion,
+                    deletedAt = deletedIso ?: local?.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    updatedAt = updatedIso
+                )
+                postUpsert("$baseUrl/rest/v1/academic_plans?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+            }
+
+            "subject" -> {
+                val local = dynamicPlanDao.getSubjectByIdIncludingDeleted(item.entityId) ?: return true
+                val row = RemoteSubjectRow(
+                    id = local.id,
+                    userId = session.userId,
+                    academicPlanId = local.academicPlanId,
+                    name = local.name,
+                    description = local.description,
+                    plannedHours = (local.weeklyGoalHours * 48.0).toInt(),
+                    color = local.colorHex,
+                    iconKey = local.iconKey,
+                    sortOrder = local.sortOrder,
+                    origin = if (local.isOfficial) "official" else "custom",
+                    status = if (local.isArchived) "archived" else "active",
+                    version = local.version,
+                    deletedAt = deletedIso ?: local.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    updatedAt = updatedIso
+                )
+                postUpsert("$baseUrl/rest/v1/subjects?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+            }
+
+            "custom_book", "book" -> {
+                val local = dynamicPlanDao.getCustomBookByIdIncludingDeleted(item.entityId) ?: return true
+                val row = RemoteBookRow(
+                    id = local.id,
+                    userId = session.userId,
+                    title = local.title,
+                    author = local.author,
+                    publisher = local.publisher,
+                    edition = local.edition,
+                    publicationYear = local.publicationYear,
+                    isbn = local.isbn,
+                    totalPages = local.totalPages,
+                    language = local.language,
+                    category = local.category,
+                    description = local.description,
+                    coverUrl = local.coverUrl,
+                    referenceUrl = local.referenceUrl,
+                    notes = local.personalNotes,
+                    bookFormat = normalizeBookFormat(local.bookFormat),
+                    readingStatus = mapBookStatusToSupabase(local.status),
+                    pagesRead = local.pagesRead,
+                    chaptersCompleted = local.chaptersRead ?: 0,
+                    favorite = local.isFavorite,
+                    archived = local.isArchived,
+                    origin = if (local.officialBookId != null) "official_override" else "custom",
+                    officialBookId = local.officialBookId,
+                    version = local.version,
+                    deletedAt = deletedIso ?: local.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    updatedAt = updatedIso
+                )
+                postUpsert("$baseUrl/rest/v1/books?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+            }
+
+            "subject_book" -> {
+                val local = dynamicPlanDao.getSubjectBookByIdIncludingDeleted(item.entityId) ?: return true
+                val row = RemoteSubjectBookRow(
+                    id = local.id,
+                    userId = session.userId,
+                    academicPlanId = local.academicPlanId,
+                    subjectId = local.subjectId,
+                    bookId = local.bookId,
+                    readingOrder = local.readingOrder,
+                    priority = local.priority.lowercase().takeIf { it in setOf("alta", "media", "baixa") } ?: "media",
+                    readingType = if (local.readingType.equals("complementar", ignoreCase = true)) "complementar" else "obrigatoria",
+                    prescribedChapters = local.prescribedChapters,
+                    prescribedPages = local.prescribedPages,
+                    dueDate = local.dueDateIso.ifBlank { null },
+                    academicNotes = local.academicNotes,
+                    readingGoal = local.readingGoal,
+                    prescribedProgressPercent = local.prescribedProgressPercent.coerceIn(0, 100),
+                    version = local.version,
+                    deletedAt = deletedIso ?: local.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    updatedAt = updatedIso
+                )
+                postUpsert("$baseUrl/rest/v1/subject_books?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+            }
+
+            "custom_lesson" -> {
+                val local = dynamicPlanDao.getCustomLessonByIdIncludingDeleted(item.entityId) ?: return true
+                val normalizedType = local.type.takeIf { it in setOf("Aula", "Revisão", "Seminário", "Prática") } ?: "Aula"
+                val row = RemoteCustomLessonRow(
+                    id = local.id,
+                    userId = session.userId,
+                    academicPlanId = local.academicPlanId,
+                    subjectId = local.subjectId,
+                    disciplineName = local.subjectName,
+                    title = local.title,
+                    lessonDate = local.dateIso.ifBlank { null },
+                    durationMinutes = local.durationMinutes.coerceIn(5, 600),
+                    lessonType = normalizedType,
+                    description = local.notes,
+                    prescribedReading = local.readingReference,
+                    version = local.version,
+                    deletedAt = deletedIso ?: local.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    updatedAt = updatedIso
+                )
+                postUpsert("$baseUrl/rest/v1/custom_lessons?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+            }
+
+            "custom_assignment" -> {
+                val local = dynamicPlanDao.getCustomAssignmentByIdIncludingDeleted(item.entityId) ?: return true
+                val row = RemoteCustomAssignmentRow(
+                    id = local.id,
+                    userId = session.userId,
+                    academicPlanId = local.academicPlanId,
+                    subjectId = local.subjectId,
+                    disciplineName = local.subjectName,
+                    title = local.title,
+                    dueDate = local.dateIso.ifBlank { null },
+                    description = local.criteria.ifBlank { local.observations },
+                    version = local.version,
+                    deletedAt = deletedIso ?: local.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+                    updatedAt = updatedIso
+                )
+                postUpsert("$baseUrl/rest/v1/custom_assignments?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+            }
+
+            else -> {
+                val payloadElement = runCatching { json.parseToJsonElement(item.payloadJson) }
+                    .getOrElse { JsonObject(emptyMap()) }
+                val row = RemoteUserProgressRow(
+                    userId = session.userId,
+                    entityType = item.entityType,
+                    entityId = item.entityId,
+                    payload = payloadElement,
+                    version = item.recordVersion,
+                    deletedAt = deletedIso,
+                    updatedAt = updatedIso
+                )
+                postUpsert(
+                    "$baseUrl/rest/v1/user_progress?on_conflict=user_id,entity_type,entity_id",
+                    anonKey,
+                    session.accessToken,
+                    json.encodeToString(listOf(row))
+                )
+            }
+        }
+    }
+
+    private suspend fun pullDynamicTables(
+        baseUrl: String,
+        anonKey: String,
+        session: CloudAuthSession,
+        cursor: String?,
+        onTimestamp: (String) -> Unit
+    ): Int {
+        var applied = 0
+        val encodedUser = URLEncoder.encode(session.userId, "UTF-8")
+        val cursorFilter = if (!cursor.isNullOrBlank()) "&updated_at=gt.${URLEncoder.encode(cursor, "UTF-8")}" else ""
+
+        // 1. academic_plans
+        runSuspendCatching {
+            val url = "$baseUrl/rest/v1/academic_plans?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
+            val rows = json.decodeFromString<List<RemoteAcademicPlanRow>>(executeGetJson(url, anonKey, session.accessToken))
+            for (row in rows) {
+                if (row.userId != session.userId) continue
+                onTimestamp(row.updatedAt)
+                val remoteMillis = parseIsoMillis(row.updatedAt)
+                val local = dynamicPlanDao.getPlanByIdIncludingDeleted(row.id)
+                if (local != null) {
+                    val decision = TimestampConflictResolver.resolve(local.updatedAtEpochMillis, remoteMillis, local.version, row.version)
+                    if (decision.winner == "local") continue
+                }
+                dynamicPlanDao.upsertPlan(
+                    AcademicPlanEntity(
+                        id = row.id,
+                        title = row.title,
+                        year = row.year,
+                        startDateIso = row.startDate,
+                        endDateIso = row.endDate,
+                        description = row.description,
+                        type = if (row.origin == "official_2027") "official" else if (row.origin == "duplicated") "duplicated" else "custom",
+                        status = row.status,
+                        isActive = local?.isActive ?: (row.id == OFFICIAL_PLAN_2027_ID),
+                        includeDevotional = row.includeOfficialDevotionals,
+                        sourcePlanId = row.sourcePlanId,
+                        ownerUserId = row.userId,
+                        createdAtEpochMillis = row.createdAt?.let { parseIsoMillis(it) } ?: remoteMillis,
+                        updatedAtEpochMillis = remoteMillis,
+                        version = row.version,
+                        deletedAtEpochMillis = row.deletedAt?.let { parseIsoMillis(it) }
+                    )
+                )
+                applied++
+            }
+        }
+
+        // 2. subjects
+        runSuspendCatching {
+            val url = "$baseUrl/rest/v1/subjects?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
+            val rows = json.decodeFromString<List<RemoteSubjectRow>>(executeGetJson(url, anonKey, session.accessToken))
+            for (row in rows) {
+                if (row.userId != session.userId) continue
+                onTimestamp(row.updatedAt)
+                val remoteMillis = parseIsoMillis(row.updatedAt)
+                val local = dynamicPlanDao.getSubjectByIdIncludingDeleted(row.id)
+                if (local != null) {
+                    val decision = TimestampConflictResolver.resolve(local.updatedAtEpochMillis, remoteMillis, local.version, row.version)
+                    if (decision.winner == "local") continue
+                }
+                dynamicPlanDao.upsertSubject(
+                    SubjectEntity(
+                        id = row.id,
+                        academicPlanId = row.academicPlanId,
+                        name = row.name,
+                        code = local?.code.orEmpty(),
+                        description = row.description,
+                        colorHex = row.color,
+                        iconKey = row.iconKey,
+                        weeklyGoalHours = (row.plannedHours?.toDouble()?.div(48.0)) ?: local?.weeklyGoalHours ?: 2.0,
+                        sortOrder = row.sortOrder,
+                        isOfficial = row.origin == "official",
+                        isArchived = row.status == "archived",
+                        ownerUserId = row.userId,
+                        createdAtEpochMillis = row.createdAt?.let { parseIsoMillis(it) } ?: remoteMillis,
+                        updatedAtEpochMillis = remoteMillis,
+                        version = row.version,
+                        deletedAtEpochMillis = row.deletedAt?.let { parseIsoMillis(it) }
+                    )
+                )
+                applied++
+            }
+        }
+
+        // 3. books
+        runSuspendCatching {
+            val url = "$baseUrl/rest/v1/books?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
+            val rows = json.decodeFromString<List<RemoteBookRow>>(executeGetJson(url, anonKey, session.accessToken))
+            for (row in rows) {
+                if (row.userId != session.userId) continue
+                onTimestamp(row.updatedAt)
+                val remoteMillis = parseIsoMillis(row.updatedAt)
+                val local = dynamicPlanDao.getCustomBookByIdIncludingDeleted(row.id)
+                if (local != null) {
+                    val decision = TimestampConflictResolver.resolve(local.updatedAtEpochMillis, remoteMillis, local.version, row.version)
+                    if (decision.winner == "local") continue
+                }
+                dynamicPlanDao.upsertCustomBook(
+                    CustomBookEntity(
+                        id = row.id,
+                        title = row.title,
+                        author = row.author,
+                        publisher = row.publisher,
+                        edition = row.edition,
+                        publicationYear = row.publicationYear,
+                        isbn = row.isbn,
+                        totalPages = row.totalPages,
+                        pagesRead = row.pagesRead,
+                        totalChapters = local?.totalChapters,
+                        chaptersRead = row.chaptersCompleted,
+                        language = row.language,
+                        category = row.category,
+                        description = row.description,
+                        coverUrl = row.coverUrl,
+                        referenceUrl = row.referenceUrl,
+                        personalNotes = row.notes,
+                        bookFormat = normalizeBookFormat(row.bookFormat),
+                        status = mapBookStatusFromSupabase(row.readingStatus),
+                        isFavorite = row.favorite,
+                        isArchived = row.archived,
+                        officialBookId = row.officialBookId,
+                        ownerUserId = row.userId,
+                        createdAtEpochMillis = row.createdAt?.let { parseIsoMillis(it) } ?: remoteMillis,
+                        updatedAtEpochMillis = remoteMillis,
+                        version = row.version,
+                        deletedAtEpochMillis = row.deletedAt?.let { parseIsoMillis(it) }
+                    )
+                )
+                applied++
+            }
+        }
+
+        // 4. subject_books
+        runSuspendCatching {
+            val url = "$baseUrl/rest/v1/subject_books?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
+            val rows = json.decodeFromString<List<RemoteSubjectBookRow>>(executeGetJson(url, anonKey, session.accessToken))
+            for (row in rows) {
+                if (row.userId != session.userId) continue
+                onTimestamp(row.updatedAt)
+                val remoteMillis = parseIsoMillis(row.updatedAt)
+                val local = dynamicPlanDao.getSubjectBookByIdIncludingDeleted(row.id)
+                if (local != null) {
+                    val decision = TimestampConflictResolver.resolve(local.updatedAtEpochMillis, remoteMillis, local.version, row.version)
+                    if (decision.winner == "local") continue
+                }
+                dynamicPlanDao.upsertSubjectBookLink(
+                    SubjectBookCrossRefEntity(
+                        id = row.id,
+                        academicPlanId = row.academicPlanId,
+                        subjectId = row.subjectId,
+                        bookId = row.bookId,
+                        isOfficialBook = row.bookId.startsWith("book-"),
+                        readingOrder = row.readingOrder,
+                        priority = row.priority,
+                        readingType = row.readingType,
+                        prescribedChapters = row.prescribedChapters,
+                        prescribedPages = row.prescribedPages,
+                        dueDateIso = row.dueDate.orEmpty(),
+                        academicNotes = row.academicNotes,
+                        readingGoal = row.readingGoal,
+                        prescribedProgressPercent = row.prescribedProgressPercent.coerceIn(0, 100),
+                        ownerUserId = row.userId,
+                        createdAtEpochMillis = row.createdAt?.let { parseIsoMillis(it) } ?: remoteMillis,
+                        updatedAtEpochMillis = remoteMillis,
+                        version = row.version,
+                        deletedAtEpochMillis = row.deletedAt?.let { parseIsoMillis(it) }
+                    )
+                )
+                applied++
+            }
+        }
+
+        // 5. custom_lessons
+        runSuspendCatching {
+            val url = "$baseUrl/rest/v1/custom_lessons?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
+            val rows = json.decodeFromString<List<RemoteCustomLessonRow>>(executeGetJson(url, anonKey, session.accessToken))
+            for (row in rows) {
+                if (row.userId != session.userId) continue
+                onTimestamp(row.updatedAt)
+                val remoteMillis = parseIsoMillis(row.updatedAt)
+                val local = dynamicPlanDao.getCustomLessonByIdIncludingDeleted(row.id)
+                if (local != null) {
+                    val decision = TimestampConflictResolver.resolve(local.updatedAtEpochMillis, remoteMillis, local.version, row.version)
+                    if (decision.winner == "local") continue
+                }
+                dynamicPlanDao.upsertCustomLesson(
+                    CustomLessonEntity(
+                        id = row.id,
+                        academicPlanId = row.academicPlanId,
+                        subjectId = row.subjectId,
+                        subjectName = row.disciplineName,
+                        dateIso = row.lessonDate.orEmpty(),
+                        title = row.title,
+                        type = row.lessonType,
+                        readingReference = row.prescribedReading,
+                        durationMinutes = row.durationMinutes,
+                        notes = row.description,
+                        isCompleted = local?.isCompleted ?: false,
+                        ownerUserId = row.userId,
+                        createdAtEpochMillis = row.createdAt?.let { parseIsoMillis(it) } ?: remoteMillis,
+                        updatedAtEpochMillis = remoteMillis,
+                        version = row.version,
+                        deletedAtEpochMillis = row.deletedAt?.let { parseIsoMillis(it) }
+                    )
+                )
+                applied++
+            }
+        }
+
+        // 6. custom_assignments
+        runSuspendCatching {
+            val url = "$baseUrl/rest/v1/custom_assignments?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
+            val rows = json.decodeFromString<List<RemoteCustomAssignmentRow>>(executeGetJson(url, anonKey, session.accessToken))
+            for (row in rows) {
+                if (row.userId != session.userId) continue
+                onTimestamp(row.updatedAt)
+                val remoteMillis = parseIsoMillis(row.updatedAt)
+                val local = dynamicPlanDao.getCustomAssignmentByIdIncludingDeleted(row.id)
+                if (local != null) {
+                    val decision = TimestampConflictResolver.resolve(local.updatedAtEpochMillis, remoteMillis, local.version, row.version)
+                    if (decision.winner == "local") continue
+                }
+                dynamicPlanDao.upsertCustomAssignment(
+                    CustomAssignmentEntity(
+                        id = row.id,
+                        academicPlanId = row.academicPlanId,
+                        subjectId = row.subjectId,
+                        subjectName = row.disciplineName,
+                        dateIso = row.dueDate.orEmpty(),
+                        title = row.title,
+                        criteria = row.description,
+                        status = local?.status ?: AssignmentStatus.PENDENTE.code,
+                        grade = local?.grade,
+                        observations = local?.observations.orEmpty(),
+                        ownerUserId = row.userId,
+                        createdAtEpochMillis = row.createdAt?.let { parseIsoMillis(it) } ?: remoteMillis,
+                        updatedAtEpochMillis = remoteMillis,
+                        version = row.version,
+                        deletedAtEpochMillis = row.deletedAt?.let { parseIsoMillis(it) }
+                    )
+                )
+                applied++
+            }
+        }
+
+        return applied
+    }
+
+    private fun postUpsert(url: String, anonKey: String, accessToken: String, body: String): Boolean {
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("apikey", anonKey)
+            .addHeader("Authorization", "Bearer $accessToken")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        return runSuspendCatching {
+            httpClient.newCall(request).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    private fun executeGetJson(url: String, anonKey: String, accessToken: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("apikey", anonKey)
+            .addHeader("Authorization", "Bearer $accessToken")
+            .get()
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            val respBody = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val msg = extractErrorMessage(respBody, "Erro ao baixar registros remotos (${response.code}).")
+                _syncState.value = CloudSyncState.Error(msg)
+                throw IllegalStateException(msg)
+            }
+            respBody
+        }
+    }
+
+    private fun parseIsoMillis(iso: String): Long =
+        runCatching { Instant.parse(iso).toEpochMilli() }.getOrElse { System.currentTimeMillis() }
+
+    private fun maxIsoTimestamp(a: String?, b: String?): String? {
+        if (a.isNullOrBlank()) return b
+        if (b.isNullOrBlank()) return a
+        return if (parseIsoMillis(b) >= parseIsoMillis(a)) b else a
+    }
+
+    private fun normalizeBookFormat(raw: String): String = when (raw.trim().lowercase()) {
+        "digital" -> "Digital"
+        "kindle" -> "Kindle"
+        else -> "Físico"
+    }
+
+    private fun mapBookStatusToSupabase(code: String): String = when (CustomBookStatus.fromCode(code)) {
+        CustomBookStatus.NOT_STARTED -> "Não iniciado"
+        CustomBookStatus.READING -> "Em andamento"
+        CustomBookStatus.COMPLETED -> "Concluído"
+        CustomBookStatus.PAUSED -> "Pausado"
+        CustomBookStatus.WISHLIST -> "Lista de desejos"
+        CustomBookStatus.ARCHIVED -> "Pausado"
+    }
+
+    private fun mapBookStatusFromSupabase(label: String): String = CustomBookStatus.fromCode(label).code
 
     override suspend fun deleteRemoteAccount(): Result<Unit> = withContext(Dispatchers.IO) {
         runSuspendCatching {
@@ -518,7 +1116,12 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 sessionStore.clearSession()
                 return@use null
             }
-            val refreshed = parseAuthSession(body, current.email)
+            val parsed = parseAuthSession(body, current.email)
+            val refreshed = parsed?.copy(
+                displayName = parsed.displayName.ifBlank { current.displayName },
+                avatarUrl = parsed.avatarUrl ?: current.avatarUrl,
+                provider = if (parsed.provider == "email" && current.provider == "google") current.provider else parsed.provider
+            )
             if (refreshed != null) sessionStore.saveSession(refreshed)
             refreshed
         }
@@ -526,8 +1129,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
 
     private suspend fun applyRemoteRow(row: RemoteUserProgressRow, expectedUserId: String): Boolean {
         if (row.userId != expectedUserId) return false
-        val remoteMillis = runCatching { Instant.parse(row.updatedAt).toEpochMilli() }
-            .getOrElse { System.currentTimeMillis() }
+        val remoteMillis = parseIsoMillis(row.updatedAt)
         val key = "${row.entityType}:${row.entityId}"
         val localQueue = userProgressDao.getSyncQueueItem(key)
         if (localQueue != null) {

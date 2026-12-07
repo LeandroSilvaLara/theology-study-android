@@ -15,9 +15,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Assignment
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Quiz
 import androidx.compose.material.icons.outlined.Style
@@ -69,6 +72,7 @@ fun HomeRoute(
     onOpenStudyMode: () -> Unit = {},
     onOpenFlashcards: () -> Unit = {},
     onOpenQuizzes: () -> Unit = {},
+    onOpenLibrary: () -> Unit = {},
     viewModel: HomeViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -82,7 +86,8 @@ fun HomeRoute(
         onOpenProgressReport = onOpenProgressReport,
         onOpenStudyMode = onOpenStudyMode,
         onOpenFlashcards = onOpenFlashcards,
-        onOpenQuizzes = onOpenQuizzes
+        onOpenQuizzes = onOpenQuizzes,
+        onOpenLibrary = onOpenLibrary
     )
 }
 
@@ -97,7 +102,8 @@ fun HomeScreen(
     onOpenProgressReport: () -> Unit,
     onOpenStudyMode: () -> Unit = {},
     onOpenFlashcards: () -> Unit = {},
-    onOpenQuizzes: () -> Unit = {}
+    onOpenQuizzes: () -> Unit = {},
+    onOpenLibrary: () -> Unit = {}
 ) {
     when (state) {
         UiState.Loading -> LoadingSkeletonList(itemCount = 4, modifier = Modifier.padding(PlanoSpacing.md))
@@ -133,6 +139,24 @@ fun HomeScreen(
                         subtitle = data.phaseNotice,
                         statusBadge = "${data.overallAnnualPercent}% anual"
                     )
+                }
+
+                // Atalhos rápidos de criação e gestão acadêmica (48dp touch targets)
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(PlanoSpacing.xs)) {
+                        item {
+                            QuickToolButton("Novo livro", Icons.Outlined.Book, onOpenLibrary)
+                        }
+                        item {
+                            QuickToolButton("Nova disciplina", Icons.Outlined.MenuBook, onOpenCalendar)
+                        }
+                        item {
+                            QuickToolButton("Nova aula", Icons.Outlined.Add, onOpenCalendar)
+                        }
+                        item {
+                            QuickToolButton("Nova avaliação", Icons.AutoMirrored.Outlined.Assignment, onOpenAssignments)
+                        }
+                    }
                 }
 
                 // DS 4.0 Multi-Ring Annual Progress + Resume CTA

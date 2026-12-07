@@ -13,6 +13,34 @@ android {
     defaultConfig {
         minSdk = 24
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val supabaseUrl = (project.findProperty("SUPABASE_URL") as? String
+            ?: System.getenv("SUPABASE_URL")
+            ?: System.getenv("VITE_SUPABASE_URL")
+            ?: "").trim().trimEnd('/')
+        val supabaseAnonKey = (project.findProperty("SUPABASE_ANON_KEY") as? String
+            ?: System.getenv("SUPABASE_ANON_KEY")
+            ?: System.getenv("VITE_SUPABASE_ANON_KEY")
+            ?: "").trim()
+        val googleWebClientId = (project.findProperty("GOOGLE_WEB_CLIENT_ID") as? String
+            ?: System.getenv("GOOGLE_WEB_CLIENT_ID")
+            ?: System.getenv("VITE_GOOGLE_WEB_CLIENT_ID")
+            ?: "").trim()
+
+        require(!supabaseAnonKey.contains("service_role", ignoreCase = true)) {
+            "Chave administrativa service_role não pode ser embutida no APK Android."
+        }
+
+        fun escapeBuildConfig(raw: String): String =
+            raw.replace("\\", "\\\\").replace("\"", "\\\"")
+
+        buildConfigField("String", "SUPABASE_URL", "\"${escapeBuildConfig(supabaseUrl)}\"")
+        buildConfigField("String", "SUPABASE_ANON_KEY", "\"${escapeBuildConfig(supabaseAnonKey)}\"")
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${escapeBuildConfig(googleWebClientId)}\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

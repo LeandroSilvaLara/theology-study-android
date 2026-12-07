@@ -1,7 +1,8 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
-// Credenciais de assinatura são lidas somente do ambiente local de compilação.
-// Nunca grave senhas ou keystores no repositório.
+// NOTA: O aplicativo Android oficial do Plano Teológico 2027 é 100% nativo em Kotlin + Jetpack Compose
+// no diretório /android (applicationId: br.com.planoteologico2027, zero WebView/Capacitor).
+// Este arquivo permanece apenas como referência histórica desativada.
 const env = (globalThis as any).process?.env ?? {};
 const hasReleaseSigning = Boolean(
   env.ANDROID_KEYSTORE_PATH &&
@@ -11,7 +12,7 @@ const hasReleaseSigning = Boolean(
 );
 
 const config: CapacitorConfig = {
-  appId: 'br.com.planoteologico.app',
+  appId: 'br.com.planoteologico2027',
   appName: 'Plano Teológico 2027',
   webDir: 'dist',
   backgroundColor: '#f5f7fa',

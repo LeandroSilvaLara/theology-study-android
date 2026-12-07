@@ -1523,6 +1523,7 @@ export {
 export {
   TheologyGoogleSignInButton,
   TheologyAccountCard,
+  TheologyAuthWelcomeModal,
   TheologySyncStatus,
   TheologySyncDialog,
   TheologyAcademicPlanSelector,

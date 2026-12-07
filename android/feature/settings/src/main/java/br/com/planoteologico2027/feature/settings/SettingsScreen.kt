@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -295,11 +296,12 @@ fun ProfileSettingsRoute(
         onExportDiaryMarkdown = { exportDiaryMdLauncher.launch("plano-teologico-2027-diario-privado.md") },
         onSaveSupabaseConfig = viewModel::saveSupabaseConfig,
         onUpdateSyncPrivacy = viewModel::updateSyncPrivacy,
-        onSignInWithGoogle = { clientId -> viewModel.signInWithGoogle(context, clientId) },
+        onSignInWithGoogle = { clientId -> viewModel.signInWithGoogle(context, clientId, switchAccount = false) },
+        onSwitchGoogleAccount = { clientId -> viewModel.signInWithGoogle(context, clientId, switchAccount = true) },
         onSignIn = viewModel::signIn,
         onSignUp = viewModel::signUp,
         onTriggerSync = viewModel::triggerSyncAttempt,
-        onSignOut = viewModel::signOut,
+        onSignOut = { viewModel.signOut(context) },
         onSendPasswordRecovery = viewModel::sendPasswordRecovery,
         onDeleteRemoteAccount = viewModel::deleteRemoteAccount
     )
@@ -338,6 +340,7 @@ fun ProfileSettingsScreen(
     onSaveSupabaseConfig: (String, String) -> Unit = { _, _ -> },
     onUpdateSyncPrivacy: (Boolean, Boolean) -> Unit = { _, _ -> },
     onSignInWithGoogle: (String) -> Unit = {},
+    onSwitchGoogleAccount: (String) -> Unit = {},
     onSignIn: (String, String) -> Unit = { _, _ -> },
     onSignUp: (String, String) -> Unit = { _, _ -> },
     onTriggerSync: () -> Unit = {},
@@ -347,6 +350,8 @@ fun ProfileSettingsScreen(
 ) {
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var showSyncDialog by remember { mutableStateOf(false) }
+    var showAdvancedConfig by remember { mutableStateOf(false) }
+    var showEmailFallback by remember { mutableStateOf(false) }
     var googleWebClientId by remember { mutableStateOf("") }
 
     Scaffold(
@@ -369,7 +374,8 @@ fun ProfileSettingsScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(padding),
+                        .padding(padding)
+                        .imePadding(),
                     contentPadding = PaddingValues(PlanoSpacing.md),
                     verticalArrangement = Arrangement.spacedBy(PlanoSpacing.md)
                 ) {
@@ -595,7 +601,9 @@ fun ProfileSettingsScreen(
                             identity = data.accountIdentity,
                             displayName = prefs.onboardingProfile.displayName,
                             isServerConfigured = isServerConfigured,
+                            isLoading = data.isAuthBusy,
                             onConnectGoogle = { onSignInWithGoogle(googleWebClientId) },
+                            onSwitchAccount = { onSwitchGoogleAccount(googleWebClientId) },
                             onSignOut = onSignOut
                         )
                     }
@@ -607,7 +615,7 @@ fun ProfileSettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                SectionHeader(eyebrow = "Sincronização opcional", title = "Google Auth + Supabase RLS")
+                                SectionHeader(eyebrow = "Sincronização em nuvem", title = "Backup entre dispositivos")
                                 TheologySyncStatus(
                                     syncState = data.syncState,
                                     pendingCount = data.pendingSyncCount,
@@ -616,134 +624,171 @@ fun ProfileSettingsScreen(
                             }
                             Spacer(modifier = Modifier.height(PlanoSpacing.xs))
                             val syncStatusLabel = when (val s = data.syncState) {
-                                CloudSyncState.NotConfigured -> "Desativada (modo 100% offline). Pendentes locais: ${data.pendingSyncCount}."
-                                CloudSyncState.LocalOnly -> "Backend configurado, sem conta conectada. Pendentes locais: ${data.pendingSyncCount}."
-                                is CloudSyncState.Ready -> "Conectado como ${s.userEmail}. Pendentes: ${data.pendingSyncCount}."
-                                CloudSyncState.Syncing -> "Sincronizando incrementalmente..."
+                                CloudSyncState.NotConfigured -> "Operando 100% offline neste aparelho. Alterações salvas localmente: ${data.pendingSyncCount}."
+                                CloudSyncState.LocalOnly -> "Entre com sua conta Google acima para sincronizar planos, disciplinas e progresso entre celular e Web."
+                                is CloudSyncState.Ready -> "Conectado como ${s.userEmail}. Alterações pendentes: ${data.pendingSyncCount}."
+                                CloudSyncState.Syncing -> "Sincronizando alterações..."
                                 is CloudSyncState.Synced -> "Sincronizado (${s.userEmail}): ${s.pushed} enviado(s), ${s.pulled} recebido(s)."
-                                is CloudSyncState.Error -> "Erro de sincronização: ${s.message}"
+                                is CloudSyncState.Error -> "Não foi possível sincronizar: ${s.message}"
                             }
                             Text(
                                 text = syncStatusLabel,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Spacer(modifier = Modifier.height(PlanoSpacing.sm))
-                            OutlinedTextField(
-                                value = googleWebClientId,
-                                onValueChange = { googleWebClientId = it },
-                                label = { Text("Google Web Client ID (*.apps.googleusercontent.com)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
-                            OutlinedTextField(
-                                value = supabaseUrl,
-                                onValueChange = { supabaseUrl = it },
-                                label = { Text("URL HTTPS do projeto Supabase") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
-                            OutlinedTextField(
-                                value = supabaseAnonKey,
-                                onValueChange = { supabaseAnonKey = it },
-                                label = { Text("Chave pública (anon key — nunca service_role)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
-                            OutlinedButton(
-                                onClick = { onSaveSupabaseConfig(supabaseUrl, supabaseAnonKey) },
-                                modifier = Modifier.fillMaxWidth().heightIn(min = PlanoSpacing.minTouchTarget)
-                            ) {
-                                Text("Salvar configuração pública do Supabase")
+
+                            if (data.accountIdentity != null) {
+                                Spacer(modifier = Modifier.height(PlanoSpacing.sm))
+                                Row(horizontalArrangement = Arrangement.spacedBy(PlanoSpacing.xs)) {
+                                    Button(
+                                        onClick = onTriggerSync,
+                                        modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
+                                    ) {
+                                        Icon(Icons.Outlined.CloudSync, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Sincronizar agora")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onSignOut,
+                                        modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
+                                    ) {
+                                        Text("Sair")
+                                    }
+                                }
                             }
 
                             HorizontalDivider(modifier = Modifier.padding(vertical = PlanoSpacing.sm))
-                            Text("Consentimento explícito de privacidade", style = MaterialTheme.typography.titleSmall)
+                            Text("Privacidade da sincronização", style = MaterialTheme.typography.titleSmall)
                             ReminderSwitchRow(
-                                title = "Permitir sincronizar Caderno Teológico",
-                                subtitle = "Desativado por padrão — mantém anotações apenas no aparelho",
+                                title = "Sincronizar Caderno Teológico",
+                                subtitle = "Opcional — desativado por padrão para manter suas notas somente neste aparelho",
                                 checked = prefs.syncPrivacy.allowPrivateNotesSync,
                                 onCheckedChange = {
                                     onUpdateSyncPrivacy(it, prefs.syncPrivacy.allowDevotionalJournalSync)
                                 }
                             )
                             ReminderSwitchRow(
-                                title = "Permitir sincronizar Diário Devocional e Orações",
-                                subtitle = "Desativado por padrão — nunca sincroniza sem sua autorização",
+                                title = "Sincronizar Diário Devocional e Orações",
+                                subtitle = "Opcional — nunca envia reflexões sem sua autorização explícita",
                                 checked = prefs.syncPrivacy.allowDevotionalJournalSync,
                                 onCheckedChange = {
                                     onUpdateSyncPrivacy(prefs.syncPrivacy.allowPrivateNotesSync, it)
                                 }
                             )
 
-                            HorizontalDivider(modifier = Modifier.padding(vertical = PlanoSpacing.sm))
-                            Text("Conta Supabase (tokens criptografados via Keystore)", style = MaterialTheme.typography.titleSmall)
-                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
-                            OutlinedTextField(
-                                value = authEmail,
-                                onValueChange = { authEmail = it },
-                                label = { Text("E-mail") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
-                            OutlinedTextField(
-                                value = authPassword,
-                                onValueChange = { authPassword = it },
-                                label = { Text("Senha (mín. 6 caracteres)") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(modifier = Modifier.height(PlanoSpacing.sm))
-                            Row(horizontalArrangement = Arrangement.spacedBy(PlanoSpacing.xs)) {
-                                Button(
-                                    onClick = { onSignIn(authEmail, authPassword) },
-                                    modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
-                                ) {
-                                    Text("Entrar")
+                            if (isServerConfigured) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = PlanoSpacing.xs))
+                                TextButton(onClick = { showEmailFallback = !showEmailFallback }) {
+                                    Text(if (showEmailFallback) "Ocultar acesso alternativo por e-mail" else "Usar e-mail e senha (opcional)")
                                 }
-                                OutlinedButton(
-                                    onClick = { onSignUp(authEmail, authPassword) },
-                                    modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
-                                ) {
-                                    Text("Criar conta")
+                                if (showEmailFallback) {
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.xs))
+                                    OutlinedTextField(
+                                        value = authEmail,
+                                        onValueChange = { authEmail = it },
+                                        label = { Text("E-mail") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.xs))
+                                    OutlinedTextField(
+                                        value = authPassword,
+                                        onValueChange = { authPassword = it },
+                                        label = { Text("Senha (mín. 6 caracteres)") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.sm))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(PlanoSpacing.xs)) {
+                                        Button(
+                                            onClick = { onSignIn(authEmail, authPassword) },
+                                            modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
+                                        ) {
+                                            Text("Entrar")
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onSignUp(authEmail, authPassword) },
+                                            modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
+                                        ) {
+                                            Text("Criar conta")
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        TextButton(onClick = { onSendPasswordRecovery(authEmail) }) {
+                                            Text("Recuperar senha")
+                                        }
+                                        if (data.accountIdentity != null) {
+                                            TextButton(
+                                                onClick = { showDeleteAccountDialog = true },
+                                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                            ) {
+                                                Icon(Icons.Outlined.DeleteForever, contentDescription = null)
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Excluir conta remota")
+                                            }
+                                        }
+                                    }
+                                } else if (data.accountIdentity != null) {
+                                    TextButton(
+                                        onClick = { showDeleteAccountDialog = true },
+                                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                    ) {
+                                        Icon(Icons.Outlined.DeleteForever, contentDescription = null)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Excluir conta na nuvem")
+                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.height(PlanoSpacing.xs))
-                            Row(horizontalArrangement = Arrangement.spacedBy(PlanoSpacing.xs)) {
-                                Button(
-                                    onClick = onTriggerSync,
-                                    modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
-                                ) {
-                                    Icon(Icons.Outlined.CloudSync, contentDescription = null)
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Sincronizar")
+
+                            if (!data.hasBuildTimeCloudConfig) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = PlanoSpacing.xs))
+                                TextButton(onClick = { showAdvancedConfig = !showAdvancedConfig }) {
+                                    Text(
+                                        if (showAdvancedConfig) "Ocultar configuração avançada (desenvolvedor)"
+                                        else "Configuração avançada do servidor (somente desenvolvedor)"
+                                    )
                                 }
-                                OutlinedButton(
-                                    onClick = onSignOut,
-                                    modifier = Modifier.weight(1f).heightIn(min = PlanoSpacing.minTouchTarget)
-                                ) {
-                                    Text("Sair")
-                                }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                TextButton(onClick = { onSendPasswordRecovery(authEmail) }) {
-                                    Text("Recuperar senha")
-                                }
-                                TextButton(
-                                    onClick = { showDeleteAccountDialog = true },
-                                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                ) {
-                                    Icon(Icons.Outlined.DeleteForever, contentDescription = null)
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Excluir conta remota")
+                                if (showAdvancedConfig) {
+                                    Text(
+                                        text = "Em builds oficiais de produção, estes parâmetros são injetados automaticamente na compilação.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.xs))
+                                    OutlinedTextField(
+                                        value = googleWebClientId,
+                                        onValueChange = { googleWebClientId = it },
+                                        label = { Text("Google Web Client ID (*.apps.googleusercontent.com)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.xs))
+                                    OutlinedTextField(
+                                        value = supabaseUrl,
+                                        onValueChange = { supabaseUrl = it },
+                                        label = { Text("URL HTTPS do projeto Supabase") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.xs))
+                                    OutlinedTextField(
+                                        value = supabaseAnonKey,
+                                        onValueChange = { supabaseAnonKey = it },
+                                        label = { Text("Chave pública (anon key — nunca service_role)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(PlanoSpacing.xs))
+                                    OutlinedButton(
+                                        onClick = { onSaveSupabaseConfig(supabaseUrl, supabaseAnonKey) },
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = PlanoSpacing.minTouchTarget)
+                                    ) {
+                                        Text("Salvar configuração de servidor")
+                                    }
                                 }
                             }
                         }

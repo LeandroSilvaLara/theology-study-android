@@ -38,7 +38,9 @@ data class SettingsScreenData(
     val methodSources: List<MethodSourceEntry>,
     val syncState: CloudSyncState,
     val pendingSyncCount: Int,
-    val accountIdentity: GoogleIdentitySummary? = null
+    val accountIdentity: GoogleIdentitySummary? = null,
+    val hasBuildTimeCloudConfig: Boolean = false,
+    val isAuthBusy: Boolean = false
 )
 
 @HiltViewModel
@@ -54,13 +56,20 @@ class SettingsViewModel @Inject constructor(
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     val feedbackMessage: StateFlow<String?> = _feedbackMessage.asStateFlow()
 
+    private val _authBusy = MutableStateFlow(false)
+    val authBusy: StateFlow<Boolean> = _authBusy.asStateFlow()
+
     val uiState: StateFlow<UiState<SettingsScreenData>> = combine(
         preferencesDataStore.preferences,
         repository.observeMetadata(),
         repository.observeReadmeEntries(),
         repository.observeMethodSources(),
-        combine(cloudSyncGateway.syncState, repository.observePendingSyncCount()) { s, c -> s to c }
-    ) { prefs, metadata, readme, methods, (syncState, pendingCount) ->
+        combine(
+            cloudSyncGateway.syncState,
+            repository.observePendingSyncCount(),
+            _authBusy
+        ) { s, c, busy -> Triple(s, c, busy) }
+    ) { prefs, metadata, readme, methods, (syncState, pendingCount, busy) ->
         UiState.Success(
             SettingsScreenData(
                 preferences = prefs,
@@ -69,7 +78,9 @@ class SettingsViewModel @Inject constructor(
                 methodSources = methods,
                 syncState = syncState,
                 pendingSyncCount = pendingCount,
-                accountIdentity = cloudSyncGateway.getCurrentAccountIdentity()
+                accountIdentity = cloudSyncGateway.getCurrentAccountIdentity(),
+                hasBuildTimeCloudConfig = preferencesDataStore.hasBuildTimeCloudConfig(),
+                isAuthBusy = busy
             )
         )
     }.catch { err ->
@@ -191,21 +202,41 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun signInWithGoogle(activityContext: Context, googleWebClientId: String) {
+    fun signInWithGoogle(
+        activityContext: Context,
+        googleWebClientIdOverride: String = "",
+        switchAccount: Boolean = false
+    ) {
+        if (_authBusy.value) return
         viewModelScope.launch {
-            googleCredentialAuthHelper.requestGoogleIdToken(activityContext, googleWebClientId)
-                .onSuccess { tokenPayload ->
-                    cloudSyncGateway.signInWithGoogleIdToken(tokenPayload.idToken, tokenPayload.rawNonce)
-                        .onSuccess {
-                            _feedbackMessage.value = "Conta Google conectada e protegida no Android Keystore."
-                        }
-                        .onFailure { err ->
-                            _feedbackMessage.value = err.message ?: "Erro ao trocar ID Token Google com Supabase."
-                        }
-                }
-                .onFailure { err ->
-                    _feedbackMessage.value = err.message ?: "Autenticação Google cancelada ou indisponível."
-                }
+            _authBusy.value = true
+            try {
+                val resolvedClientId = preferencesDataStore.resolvedGoogleWebClientId(googleWebClientIdOverride)
+                googleCredentialAuthHelper.requestGoogleIdToken(
+                    activityContext = activityContext,
+                    webClientId = resolvedClientId,
+                    switchAccount = switchAccount
+                )
+                    .onSuccess { tokenPayload ->
+                        cloudSyncGateway.signInWithGoogleIdToken(tokenPayload.idToken, tokenPayload.rawNonce)
+                            .onSuccess {
+                                val syncResult = cloudSyncGateway.syncNow()
+                                _feedbackMessage.value = if (syncResult.isSuccess) {
+                                    "Conta Google conectada e dados sincronizados com segurança."
+                                } else {
+                                    "Conta Google conectada. A sincronização continuará automaticamente quando houver internet."
+                                }
+                            }
+                            .onFailure { err ->
+                                _feedbackMessage.value = err.message ?: "Erro ao validar sua conta Google no servidor."
+                            }
+                    }
+                    .onFailure { err ->
+                        _feedbackMessage.value = err.message ?: "Login com Google cancelado."
+                    }
+            } finally {
+                _authBusy.value = false
+            }
         }
     }
 
@@ -225,10 +256,13 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun signOut() {
+    fun signOut(activityContext: Context? = null) {
         viewModelScope.launch {
+            if (activityContext != null) {
+                googleCredentialAuthHelper.clearCredentialState(activityContext)
+            }
             cloudSyncGateway.signOut()
-                .onSuccess { _feedbackMessage.value = "Sessão encerrada com segurança." }
+                .onSuccess { _feedbackMessage.value = "Sessão encerrada com segurança. Seus dados locais permanecem no aparelho." }
                 .onFailure { err -> _feedbackMessage.value = err.message }
         }
     }

@@ -285,10 +285,15 @@ test('Room v2 MIGRATION_1_2 aligns with entity columns and DatabaseModule regist
     assert.ok(migrationFile.includes(`ALTER TABLE sync_queue ADD COLUMN ${col}`), `Missing sync_queue column ${col} in MIGRATION_1_2`);
     assert.ok(entitiesFile.includes(`val ${col}:`), `Missing sync_queue field ${col} in PlanoEntities.kt`);
   }
-  assert.ok(dbFile.includes('version = 3'), 'PlanoDatabase must be at version 3');
+  assert.ok(dbFile.includes('version = 4'), 'PlanoDatabase must be at version 4');
   assert.ok(dbFile.includes('exportSchema = true'), 'PlanoDatabase must enable exportSchema = true');
   assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_1_2'), 'DatabaseModule must register MIGRATION_1_2');
   assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_2_3'), 'DatabaseModule must register MIGRATION_2_3');
+  assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_3_4'), 'DatabaseModule must register MIGRATION_3_4');
+  assert.ok(
+    migrationFile.includes('ALTER TABLE custom_books ADD COLUMN bookFormat'),
+    'MIGRATION_3_4 must add bookFormat column to custom_books non-destructively'
+  );
 });
 
 test('Security hardening, Supabase v2 SQL + RLS tests, Glance widget, Gradle scripts, and 4 audit docs exist', () => {
@@ -549,7 +554,7 @@ test('RF01–RF07: Google Auth, interactive Cloud Sync, Room v3, PostgreSQL v3 R
     assert.ok(androidV41.includes(`fun ${comp}(`), `Missing DS 4.1 Android component ${comp}`);
   }
 
-  // 4. Verify PostgreSQL v3 migration enforces FORCE ROW LEVEL SECURITY on all new tables
+  // 4. Verify PostgreSQL v3 + v4 migrations enforce FORCE ROW LEVEL SECURITY, composite PKs, and book_format
   const pgV3 = fs.readFileSync(path.resolve('supabase/migrations/202612030001_multi_year_plans_subjects_books_rls.sql'), 'utf8').toLowerCase();
   assert.ok(pgV3.includes('enable row level security'), 'PostgreSQL v3 migration must enable row level security');
   assert.ok(pgV3.includes('force row level security'), 'PostgreSQL v3 migration must enforce FORCE ROW LEVEL SECURITY');
@@ -560,7 +565,30 @@ test('RF01–RF07: Google Auth, interactive Cloud Sync, Room v3, PostgreSQL v3 R
       `Missing FORCE RLS coverage for ${table}`,
     );
   }
+
+  const pgV4Path = path.resolve('supabase/migrations/202612070001_multiuser_pk_and_book_format.sql');
+  assert.equal(fs.existsSync(pgV4Path), true, 'Missing PostgreSQL v4 composite PK & book_format migration');
+  const pgV4 = fs.readFileSync(pgV4Path, 'utf8').toLowerCase();
+  assert.ok(pgV4.includes('primary key (user_id, id)'), 'PostgreSQL v4 migration must enforce composite PK (user_id, id)');
+  assert.ok(pgV4.includes('book_format'), 'PostgreSQL v4 migration must add book_format column');
+  assert.ok(pgV4.includes('lista de desejos'), 'PostgreSQL v4 migration must support Lista de desejos status');
+  assert.ok(pgV4.includes("'favorite'"), 'PostgreSQL v4 migration must allow favorite entity_type in user_progress');
+
+  // 5. Verify build-time Android BuildConfig public config injection (zero hardcoded secrets)
+  const dbGradle = fs.readFileSync(path.join(ANDROID_ROOT, 'core/database/build.gradle.kts'), 'utf8');
+  assert.ok(dbGradle.includes('buildConfig = true'), 'core/database must enable BuildConfig');
+  assert.ok(dbGradle.includes('buildConfigField("String", "SUPABASE_URL"'), 'core/database must inject SUPABASE_URL via BuildConfig');
+  assert.ok(dbGradle.includes('buildConfigField("String", "SUPABASE_ANON_KEY"'), 'core/database must inject SUPABASE_ANON_KEY via BuildConfig');
+  assert.ok(dbGradle.includes('buildConfigField("String", "GOOGLE_WEB_CLIENT_ID"'), 'core/database must inject GOOGLE_WEB_CLIENT_ID via BuildConfig');
+
+  // 6. Verify 100% native Gradle Android Release CI/CD workflow (zero Capacitor) + User Guide
+  const releaseWorkflow = fs.readFileSync(path.resolve('.github/workflows/android-release.yml'), 'utf8');
+  assert.ok(releaseWorkflow.includes(':app:assembleRelease') || releaseWorkflow.includes('assembleRelease'), 'android-release.yml must build native release APK');
+  assert.ok(releaseWorkflow.includes(':app:bundleRelease') || releaseWorkflow.includes('bundleRelease'), 'android-release.yml must build native release AAB');
+  assert.equal(releaseWorkflow.includes('npx cap'), false, 'android-release.yml must NOT use Capacitor');
+  assert.equal(fs.existsSync(path.resolve('docs/GUIA_DO_USUARIO.md')), true, 'docs/GUIA_DO_USUARIO.md must exist');
 });
+
 
 
 

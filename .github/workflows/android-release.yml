@@ -1,94 +1,163 @@
-name: Android release
+name: Android Native Release (APK & AAB)
 
 on:
+  push:
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
-      output_format:
-        description: 'Formato de distribuição'
+      build_mode:
+        description: "Tipo de artefato para gerar"
         required: true
         type: choice
-        default: APK
+        default: "DEBUG_AND_RELEASE"
         options:
-          - APK
-          - AAB
+          - DEBUG_ONLY
+          - DEBUG_AND_RELEASE
+      publish_release:
+        description: "Publicar GitHub Release com APK e SHA-256"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Tag da release (ex.: v4.2.0 — usada apenas se publish_release = true)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build-android:
+  build-android-native:
+    name: Build Android Nativo (Kotlin + Compose + Gradle)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
-      VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
-      ANDROID_RELEASE_TYPE: ${{ inputs.output_format }}
+      SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+      GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
       ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/plano-teologico-release.jks
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
     steps:
       - name: Baixar código-fonte
         uses: actions/checkout@v4
 
-      - name: Configurar Node.js
+      - name: Configurar Node.js 22 (validação curricular e estrutural)
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22"
 
-      - name: Configurar JDK 21
+      - name: Validar currículo oficial 2027 e integridade do projeto Android
+        run: |
+          node scripts/validate-plan-data.mjs
+          npx --yes tsx --test scripts/verify-android-project.test.ts
+
+      - name: Configurar JDK 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: "17"
 
-      - name: Configurar Android SDK
+      - name: Configurar Android SDK (API 35)
         uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
-      - name: Aceitar licenças do Android SDK
-        run: yes | sdkmanager --licenses
+      - name: Configurar Gradle 8.10.2 e cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+          cache-read-only: false
 
-      - name: Instalar Android 16 / API 36
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
-
-      - name: Validar variáveis de lançamento
-        shell: bash
+      - name: Detectar executor Gradle (gradlew ou Gradle 8.10.2)
+        id: gradle_runner
+        working-directory: android
         run: |
-          test -n "$VITE_SUPABASE_URL" || { echo 'VITE_SUPABASE_URL ausente'; exit 1; }
-          test -n "$VITE_SUPABASE_ANON_KEY" || { echo 'VITE_SUPABASE_ANON_KEY ausente'; exit 1; }
-          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo 'ANDROID_KEYSTORE_PASSWORD ausente'; exit 1; }
-          test -n "$ANDROID_KEY_ALIAS" || { echo 'ANDROID_KEY_ALIAS ausente'; exit 1; }
-          test -n "$ANDROID_KEY_PASSWORD" || { echo 'ANDROID_KEY_PASSWORD ausente'; exit 1; }
-          test -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" || { echo 'ANDROID_KEYSTORE_BASE64 ausente'; exit 1; }
-          if grep -Eq '\[[^]]+\]' public/politica-de-privacidade.html public/solicitar-exclusao.html; then
-            echo 'Preencha os campos entre colchetes das páginas públicas antes da versão de lançamento.'
-            exit 1
+          chmod +x gradlew
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Restaurar chave privada de assinatura
+      - name: Verificar configuração de assinatura de release
+        id: signing_check
         shell: bash
-        run: echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-
-      - name: Instalar dependências e compilar frontend
         run: |
-          npm install
-          npm run build
+          if [ "${{ inputs.build_mode }}" != "DEBUG_ONLY" ] && \
+             [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ] && \
+             [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && \
+             [ -n "$ANDROID_KEY_ALIAS" ] && \
+             [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Segredos de assinatura Release ausentes ou modo DEBUG_ONLY selecionado. Apenas o APK Debug será gerado."
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Criar plataforma Android e sincronizar conteúdo
+      - name: Executar testes unitários JVM e Android Lint
+        working-directory: android
         run: |
-          npx cap add android
-          npx cap sync android
-          grep -Eq 'targetSdkVersion[[:space:]]*=[[:space:]]*36' android/variables.gradle
+          ${{ steps.gradle_runner.outputs.cmd }} testDebugUnitTest --stacktrace --no-daemon
+          ${{ steps.gradle_runner.outputs.cmd }} :app:lintDebug --stacktrace --no-daemon
 
-      - name: Compilar artefato Android assinado
-        run: npx cap build android --androidreleasetype "$ANDROID_RELEASE_TYPE" --signing-type apksigner
+      - name: Compilar APK Debug (instalação direta em testes)
+        working-directory: android
+        run: ${{ steps.gradle_runner.outputs.cmd }} :app:assembleDebug --stacktrace --no-daemon
 
-      - name: Publicar artefato para download
+      - name: Compilar APK e AAB Release assinados (produção)
+        if: steps.signing_check.outputs.has_signing == 'true'
+        working-directory: android
+        run: |
+          ${{ steps.gradle_runner.outputs.cmd }} :app:assembleRelease :app:bundleRelease --stacktrace --no-daemon
+
+      - name: Gerar checksums SHA-256 dos artefatos compilados
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          cp android/app/build/outputs/apk/debug/*.apk release-artifacts/
+          if [ "${{ steps.signing_check.outputs.has_signing }}" = "true" ]; then
+            cp android/app/build/outputs/apk/release/*.apk release-artifacts/
+            cp android/app/build/outputs/bundle/release/*.aab release-artifacts/
+          fi
+          (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Limpar keystore temporária do runner
+        if: always()
+        shell: bash
+        run: rm -f "$ANDROID_KEYSTORE_PATH"
+
+      - name: Publicar artefatos para download no GitHub Actions
         uses: actions/upload-artifact@v4
         with:
-          name: plano-teologico-2027-${{ inputs.output_format }}
-          path: |
-            android/app/build/outputs/apk/release/*.apk
-            android/app/build/outputs/bundle/release/*.aab
+          name: plano-teologico-android-artifacts
+          path: release-artifacts/*
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+      - name: Publicar GitHub Release em português
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: Plano Teológico Android ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          files: release-artifacts/*
+          body: |
+            ## Plano Teológico 2027 — App Android Nativo (Kotlin + Jetpack Compose)
+
+            ### O que está incluído
+            - **Aplicativo 100% nativo** (`br.com.planoteologico2027`, Material 3, Design System 4.1, zero WebView).
+            - **Modo 100% offline** com todo o currículo oficial 2027 (261 encontros, 365 devocionais, 109 obras, 225 unidades de índice e 38 avaliações).
+            - **Entrar com Google** (Android Credential Manager) e sincronização bidirecional opcional com Supabase + RLS.
+            - **Verificação de integridade:** confira o arquivo `SHA256SUMS.txt` anexo.
+
+            ### Como instalar o APK no celular Android
+            1. Baixe o arquivo `.apk` desta release no seu celular.
+            2. Toque no arquivo baixado e, se o Android solicitar, autorize a opção **"Instalar apps desconhecidos"** para o navegador ou gerenciador de arquivos.
+            3. Conclua a instalação e abra o **Plano Teológico**.

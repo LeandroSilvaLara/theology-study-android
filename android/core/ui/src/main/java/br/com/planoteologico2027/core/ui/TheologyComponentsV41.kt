@@ -28,11 +28,15 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -72,22 +76,33 @@ import br.com.planoteologico2027.core.model.GoogleIdentitySummary
 
 @Composable
 fun TheologyGoogleSignInButton(
-    label: String = "Continuar com Google",
+    label: String = "Entrar com Google",
     enabled: Boolean = true,
+    loading: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Button(
         onClick = onClick,
-        enabled = enabled,
+        enabled = enabled && !loading,
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = PlanoSpacing.minTouchTarget),
         shape = RoundedCornerShape(12.dp)
     ) {
-        Icon(Icons.Outlined.AccountCircle, contentDescription = null)
-        Spacer(Modifier.width(8.dp))
-        Text(text = label, fontWeight = FontWeight.SemiBold)
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onPrimary
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(text = "Conectando com Google...", fontWeight = FontWeight.SemiBold)
+        } else {
+            Icon(Icons.Outlined.AccountCircle, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(text = label, fontWeight = FontWeight.SemiBold)
+        }
     }
 }
 
@@ -98,6 +113,8 @@ fun TheologyAccountCard(
     isServerConfigured: Boolean,
     onConnectGoogle: () -> Unit,
     onSignOut: () -> Unit,
+    isLoading: Boolean = false,
+    onSwitchAccount: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     EditorialCard(modifier = modifier) {
@@ -122,7 +139,7 @@ fun TheologyAccountCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = identity?.fullName?.ifBlank { displayName.ifBlank { "Estudante" } }
-                            ?: displayName.ifBlank { "Modo local (sem conta Google)" },
+                            ?: displayName.ifBlank { "Modo offline (sem conta Google)" },
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -130,13 +147,13 @@ fun TheologyAccountCard(
                     Text(
                         text = identity?.email
                             ?: if (isServerConfigured) {
-                                "Conecte sua conta Google para sincronizar entre dispositivos."
+                                "Entre com sua conta Google para salvar e sincronizar seus estudos entre celular e computador."
                             } else {
-                                "Configuração do servidor pendente — operando 100% offline."
+                                "Operando 100% offline neste aparelho. A sincronização em nuvem ainda não está habilitada neste build."
                             },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -144,18 +161,38 @@ fun TheologyAccountCard(
 
             if (identity == null) {
                 TheologyGoogleSignInButton(
-                    label = "Conectar com Google",
+                    label = "Entrar com Google",
                     enabled = isServerConfigured,
+                    loading = isLoading,
                     onClick = onConnectGoogle
                 )
+                Text(
+                    text = "Usamos apenas nome, foto e e-mail para identificar sua conta. Nunca acessamos seu Gmail ou Google Drive.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             } else {
-                OutlinedButton(
-                    onClick = onSignOut,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = PlanoSpacing.minTouchTarget)
-                ) {
-                    Text("Desconectar conta Google")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onSwitchAccount != null) {
+                        OutlinedButton(
+                            onClick = onSwitchAccount,
+                            enabled = !isLoading,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = PlanoSpacing.minTouchTarget)
+                        ) {
+                            Text("Trocar conta")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onSignOut,
+                        enabled = !isLoading,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = PlanoSpacing.minTouchTarget)
+                    ) {
+                        Text("Sair")
+                    }
                 }
             }
         }
@@ -484,19 +521,28 @@ fun TheologySubjectForm(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TheologyBookForm(
     onSubmit: (title: String, author: String, publisher: String, totalPages: Int?) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    initialTitle: String = "",
+    initialAuthor: String = "",
+    initialPublisher: String = "",
+    initialTotalPages: Int? = null,
+    initialFormat: String = "Físico",
+    onSubmitWithFormat: ((title: String, author: String, publisher: String, totalPages: Int?, bookFormat: String) -> Unit)? = null
 ) {
-    var title by remember { mutableStateOf("") }
-    var author by remember { mutableStateOf("") }
-    var publisher by remember { mutableStateOf("") }
-    var totalPagesText by remember { mutableStateOf("") }
+    var title by remember { mutableStateOf(initialTitle) }
+    var author by remember { mutableStateOf(initialAuthor) }
+    var publisher by remember { mutableStateOf(initialPublisher) }
+    var totalPagesText by remember { mutableStateOf(initialTotalPages?.toString().orEmpty()) }
+    var bookFormat by remember { mutableStateOf(initialFormat) }
+    val formats = listOf("Físico", "Digital", "Kindle")
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Adicionar livro à biblioteca") },
+        title = { Text(if (initialTitle.isBlank()) "Adicionar livro à biblioteca" else "Editar livro") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -527,14 +573,34 @@ fun TheologyBookForm(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Text("Formato do exemplar", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    formats.forEach { fmt ->
+                        FilterChip(
+                            selected = bookFormat == fmt,
+                            onClick = { bookFormat = fmt },
+                            label = { Text(fmt) }
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onSubmit(title.trim(), author.trim(), publisher.trim(), totalPagesText.toIntOrNull()) },
+                onClick = {
+                    val cleanTitle = title.trim()
+                    val cleanAuthor = author.trim()
+                    val cleanPublisher = publisher.trim()
+                    val parsedPages = totalPagesText.toIntOrNull()
+                    if (onSubmitWithFormat != null) {
+                        onSubmitWithFormat(cleanTitle, cleanAuthor, cleanPublisher, parsedPages, bookFormat)
+                    } else {
+                        onSubmit(cleanTitle, cleanAuthor, cleanPublisher, parsedPages)
+                    }
+                },
                 enabled = title.trim().isNotEmpty() && author.trim().isNotEmpty()
             ) {
-                Text("Cadastrar livro")
+                Text(if (initialTitle.isBlank()) "Cadastrar livro" else "Salvar alterações")
             }
         },
         dismissButton = {

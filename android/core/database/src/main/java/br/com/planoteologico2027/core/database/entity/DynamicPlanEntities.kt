@@ -94,6 +94,7 @@ data class CustomBookEntity(
     val coverUrl: String = "",
     val referenceUrl: String = "",
     val personalNotes: String = "",
+    val bookFormat: String = "Físico",
     val status: String = "not_started",
     val isFavorite: Boolean = false,
     val isArchived: Boolean = false,

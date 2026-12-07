@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import br.com.planoteologico2027.core.database.BuildConfig
 import br.com.planoteologico2027.core.model.ReadingPreferences
 import br.com.planoteologico2027.core.model.ReadingTheme
 import br.com.planoteologico2027.core.model.StudentOnboardingProfile
@@ -112,10 +113,18 @@ class UserPreferencesDataStore @Inject constructor(
             studyReminderMinute = prefs[Keys.STUDY_REMINDER_MINUTE] ?: 15,
             assignmentReminderEnabled = prefs[Keys.ASSIGNMENT_REMINDER_ENABLED] ?: false,
             overdueReminderEnabled = prefs[Keys.OVERDUE_REMINDER_ENABLED] ?: false,
-            supabaseUrl = prefs[Keys.SUPABASE_URL].orEmpty(),
-            supabaseAnonKey = prefs[Keys.SUPABASE_ANON_KEY].orEmpty()
+            supabaseUrl = prefs[Keys.SUPABASE_URL].orEmpty().ifBlank { BuildConfig.SUPABASE_URL },
+            supabaseAnonKey = prefs[Keys.SUPABASE_ANON_KEY].orEmpty().ifBlank { BuildConfig.SUPABASE_ANON_KEY }
         )
     }
+
+    fun resolvedGoogleWebClientId(overrideValue: String = ""): String =
+        overrideValue.trim().ifBlank { BuildConfig.GOOGLE_WEB_CLIENT_ID.trim() }
+
+    fun hasBuildTimeCloudConfig(): Boolean =
+        BuildConfig.SUPABASE_URL.startsWith("https://", ignoreCase = true) &&
+            BuildConfig.SUPABASE_ANON_KEY.isNotBlank() &&
+            !BuildConfig.SUPABASE_ANON_KEY.contains("service_role", ignoreCase = true)
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.planoPreferencesDataStore.edit { it[Keys.THEME_MODE] = mode.name }

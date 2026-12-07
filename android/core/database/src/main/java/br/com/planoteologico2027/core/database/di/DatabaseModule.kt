@@ -41,7 +41,8 @@ object DatabaseProvidesModule {
         )
             .addMigrations(
                 PlanoMigrations.MIGRATION_1_2,
-                PlanoMigrations.MIGRATION_2_3
+                PlanoMigrations.MIGRATION_2_3,
+                PlanoMigrations.MIGRATION_3_4
             )
             .build()
 

@@ -26,6 +26,9 @@ interface DynamicPlanDao {
     @Query("SELECT * FROM academic_plans WHERE id = :planId AND deletedAtEpochMillis IS NULL LIMIT 1")
     suspend fun getPlanById(planId: String): AcademicPlanEntity?
 
+    @Query("SELECT * FROM academic_plans WHERE id = :planId LIMIT 1")
+    suspend fun getPlanByIdIncludingDeleted(planId: String): AcademicPlanEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPlan(plan: AcademicPlanEntity)
 
@@ -45,6 +48,9 @@ interface DynamicPlanDao {
     @Query("SELECT * FROM subjects WHERE id = :subjectId AND deletedAtEpochMillis IS NULL LIMIT 1")
     suspend fun getSubjectById(subjectId: String): SubjectEntity?
 
+    @Query("SELECT * FROM subjects WHERE id = :subjectId LIMIT 1")
+    suspend fun getSubjectByIdIncludingDeleted(subjectId: String): SubjectEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSubject(subject: SubjectEntity)
 
@@ -60,6 +66,9 @@ interface DynamicPlanDao {
 
     @Query("SELECT * FROM custom_books WHERE id = :bookId AND deletedAtEpochMillis IS NULL LIMIT 1")
     suspend fun getCustomBookById(bookId: String): CustomBookEntity?
+
+    @Query("SELECT * FROM custom_books WHERE id = :bookId LIMIT 1")
+    suspend fun getCustomBookByIdIncludingDeleted(bookId: String): CustomBookEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCustomBook(book: CustomBookEntity)
@@ -77,6 +86,9 @@ interface DynamicPlanDao {
     @Query("SELECT * FROM subject_books WHERE bookId = :bookId AND deletedAtEpochMillis IS NULL ORDER BY readingOrder ASC")
     fun observeLinksForBook(bookId: String): Flow<List<SubjectBookCrossRefEntity>>
 
+    @Query("SELECT * FROM subject_books WHERE id = :linkId LIMIT 1")
+    suspend fun getSubjectBookByIdIncludingDeleted(linkId: String): SubjectBookCrossRefEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSubjectBookLink(link: SubjectBookCrossRefEntity)
 
@@ -86,6 +98,12 @@ interface DynamicPlanDao {
     // Aulas e Avaliações Personalizadas (RF07)
     @Query("SELECT * FROM custom_lessons WHERE academicPlanId = :planId AND deletedAtEpochMillis IS NULL ORDER BY dateIso ASC")
     fun observeCustomLessonsForPlan(planId: String): Flow<List<CustomLessonEntity>>
+
+    @Query("SELECT * FROM custom_lessons WHERE id = :lessonId AND deletedAtEpochMillis IS NULL LIMIT 1")
+    suspend fun getCustomLessonById(lessonId: String): CustomLessonEntity?
+
+    @Query("SELECT * FROM custom_lessons WHERE id = :lessonId LIMIT 1")
+    suspend fun getCustomLessonByIdIncludingDeleted(lessonId: String): CustomLessonEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCustomLesson(lesson: CustomLessonEntity)
@@ -98,6 +116,9 @@ interface DynamicPlanDao {
 
     @Query("SELECT * FROM custom_assignments WHERE academicPlanId = :planId AND deletedAtEpochMillis IS NULL ORDER BY dateIso ASC")
     fun observeCustomAssignmentsForPlan(planId: String): Flow<List<CustomAssignmentEntity>>
+
+    @Query("SELECT * FROM custom_assignments WHERE id = :assignmentId LIMIT 1")
+    suspend fun getCustomAssignmentByIdIncludingDeleted(assignmentId: String): CustomAssignmentEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCustomAssignment(assignment: CustomAssignmentEntity)

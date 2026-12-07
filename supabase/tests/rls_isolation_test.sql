@@ -37,8 +37,11 @@ begin
   insert into public.subjects (id, user_id, academic_plan_id, name, color, icon_key)
   values (subj_a, user_a, plan_a, 'Psicologia Pastoral', '#238C77', 'heart');
 
-  insert into public.books (id, user_id, title, author, total_pages)
-  values (book_a, user_a, 'Aconselhamento Bíblico', 'Jay Adams', 320);
+  insert into public.academic_plans (id, user_id, year, title, start_date, end_date, origin)
+  values ('plan-official-2027', user_a, 2027, 'Plano Teológico 2027', '2027-01-01', '2027-12-31', 'official_2027');
+
+  insert into public.books (id, user_id, title, author, total_pages, book_format, reading_status)
+  values (book_a, user_a, 'Aconselhamento Bíblico', 'Jay Adams', 320, 'Kindle', 'Lista de desejos');
 
   insert into public.subject_books (id, user_id, academic_plan_id, subject_id, book_id, reading_type)
   values (link_a, user_a, plan_a, subj_a, book_a, 'obrigatoria');
@@ -48,6 +51,10 @@ begin
 
   -- Sessão autenticada do Usuário B
   perform set_config('request.jwt.claim.sub', user_b::text, true);
+
+  -- Usuário B pode sincronizar o mesmo ID determinístico 'plan-official-2027' sem colisão de chave primária
+  insert into public.academic_plans (id, user_id, year, title, start_date, end_date, origin)
+  values ('plan-official-2027', user_b, 2027, 'Plano Teológico 2027', '2027-01-01', '2027-12-31', 'official_2027');
 
   -- Usuário B NÃO pode ler nenhum registro do Usuário A em nenhuma tabela
   select (
@@ -115,7 +122,7 @@ begin
     raise exception 'FALHA RLS: Usuário A deveria visualizar 1 associação própria, mas viu %', visible_count;
   end if;
 
-  raise notice 'SUCESSO RLS v3: Isolamento completo verificado em todas as tabelas e relacionamentos M:N entre Usuário A e Usuário B.';
+  raise notice 'SUCESSO RLS v4: Isolamento completo e coexistência multiusuário verificados em todas as tabelas entre Usuário A e Usuário B.';
 end;
 $$;
 
