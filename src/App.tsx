@@ -153,8 +153,18 @@ import {
   type CustomAssignmentFormValues,
   type CustomLessonFormValues,
 } from './components/CustomLessonModal';
+import libraryImportSeed from './data/libraryImportSeed.json';
 
 const DevComponentGallery = lazy(() => import('./design-system/ComponentGallery'));
+
+function normalizeLibraryTitle(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
 
 const PAGE_META: Record<AppPage, { group: string; title: string }> = {
   dashboard: { group: 'Minha jornada', title: 'Visão geral' },
@@ -315,6 +325,158 @@ export default function App() {
   useEffect(() => {
     void refreshAllData();
   }, [refreshAllData]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const importKindleLibrary = async () => {
+      const legacyMarkerKey = `library-kindle-import-v1:${scope}`;
+      const markerKey = `library-kindle-import-v2:${scope}`;
+      const marker = await db.meta.get(markerKey);
+      if (marker || cancelled) return;
+
+      const legacyMarker = await db.meta.get(legacyMarkerKey);
+      if (legacyMarker) {
+        const previousImports = await db.customBooks
+          .where('scope')
+          .equals(scope)
+          .filter(item => (
+            (item.origin === 'custom' || item.origin === 'official_override')
+            && (item.formats?.length ?? 0) > 0
+          ))
+          .toArray();
+        await db.customBooks.bulkDelete(previousImports.map(item => item.id));
+      }
+
+      const existing = await db.customBooks.where('scope').equals(scope).toArray();
+      const now = new Date().toISOString();
+      let added = 0;
+      let merged = 0;
+      const existingByTitle = new Map(
+        existing
+          .filter(item => !item.deletedAt)
+          .map(item => [normalizeLibraryTitle(item.title), item]),
+      );
+      const officialByTitle = new Map(
+        officialBooks.map(item => [normalizeLibraryTitle(String(item.Livro ?? item.title ?? '')), item]),
+      );
+
+      for (const item of libraryImportSeed as Array<{
+        title: string;
+        author: string;
+        category: string;
+        formats: ('kindle' | 'physical')[];
+        kindleStatus?: 'Adquirido' | 'Emprestado' | '';
+        physicalNote?: string;
+      }>) {
+        const key = normalizeLibraryTitle(item.title);
+        const current = existingByTitle.get(key);
+        if (current) {
+          const formats = Array.from(new Set([...(current.formats ?? []), ...item.formats]));
+          await db.customBooks.put({
+            ...current,
+            formats,
+            kindleStatus: current.kindleStatus || item.kindleStatus || '',
+            physicalNote: current.physicalNote || item.physicalNote || '',
+            updatedAt: now,
+            version: (current.version ?? 1) + 1,
+          });
+          merged += 1;
+          continue;
+        }
+
+        const official = officialByTitle.get(key);
+        if (official) {
+          const officialId = String(official.id ?? official.Livro ?? key);
+          const recordId = `ov-${scope}-${officialId}`;
+          await db.customBooks.put({
+            id: recordId,
+            scope,
+            title: item.title,
+            author: item.author,
+            publisher: '',
+            edition: '',
+            publicationYear: null,
+            isbn: '',
+            totalPages: null,
+            language: 'Português',
+            category: item.category,
+            description: '',
+            coverUrl: '',
+            referenceUrl: '',
+            notes: '',
+            technicalMetadata: {},
+            formats: item.formats,
+            kindleStatus: item.kindleStatus ?? '',
+            physicalNote: item.physicalNote ?? '',
+            chapters: [],
+            readingStatus: 'Não iniciado',
+            pagesRead: null,
+            chaptersCompleted: 0,
+            startedAt: null,
+            completedAt: null,
+            readingHistory: [],
+            favorite: false,
+            archived: false,
+            origin: 'official_override',
+            officialBookId: officialId,
+            createdAt: now,
+            updatedAt: now,
+            version: 1,
+            deletedAt: null,
+          });
+          merged += 1;
+          continue;
+        }
+
+        const id = generateUuid();
+        await db.customBooks.put({
+          id,
+          scope,
+          title: item.title,
+          author: item.author,
+          publisher: '',
+          edition: '',
+          publicationYear: null,
+          isbn: '',
+          totalPages: null,
+          language: 'Português',
+          category: item.category,
+          description: '',
+          coverUrl: '',
+          referenceUrl: '',
+          notes: '',
+          technicalMetadata: {},
+          formats: item.formats,
+          kindleStatus: item.kindleStatus ?? '',
+          physicalNote: item.physicalNote ?? '',
+          chapters: [],
+          readingStatus: 'Não iniciado',
+          pagesRead: null,
+          chaptersCompleted: 0,
+          startedAt: null,
+          completedAt: null,
+          readingHistory: [],
+          favorite: false,
+          archived: false,
+          origin: 'custom',
+          officialBookId: null,
+          createdAt: now,
+          updatedAt: now,
+          version: 1,
+          deletedAt: null,
+        });
+        existingByTitle.set(key, await db.customBooks.get(id) as BookRecord);
+        await enqueueSyncOutbox(scope, 'book', id, 'upsert');
+        added += 1;
+      }
+
+      await db.meta.put({ key: markerKey, value: JSON.stringify({ added, merged, at: now }) });
+      await refreshAllData();
+      setToast(`Biblioteca importada: ${added} obra(s) nova(s), ${merged} mesclada(s).`);
+    };
+    void importKindleLibrary();
+    return () => { cancelled = true; };
+  }, [scope, refreshAllData]);
 
   // Apply theme & reading typography tokens to documentElement
   useEffect(() => {
@@ -1312,6 +1474,10 @@ export default function App() {
         coverUrl: values.coverUrl,
         referenceUrl: values.referenceUrl,
         notes: values.notes,
+        technicalMetadata: values.technicalMetadata ?? {},
+        formats: [],
+        kindleStatus: '',
+        physicalNote: '',
         chapters: values.chapters,
         readingStatus: 'Não iniciado',
         pagesRead: null,
@@ -1397,6 +1563,10 @@ export default function App() {
         coverUrl: values.coverUrl,
         referenceUrl: values.referenceUrl,
         notes: values.notes,
+        technicalMetadata: values.technicalMetadata ?? existing?.technicalMetadata ?? {},
+        formats: existing?.formats ?? book.formats ?? [],
+        kindleStatus: existing?.kindleStatus ?? book.kindleStatus ?? '',
+        physicalNote: existing?.physicalNote ?? book.physicalNote ?? '',
         chapters: values.chapters,
         readingStatus: existing?.readingStatus ?? book.readingStatus,
         pagesRead: existing?.pagesRead ?? book.pagesRead,

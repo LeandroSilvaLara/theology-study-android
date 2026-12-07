@@ -40,6 +40,8 @@ type LibrarySectionTab =
   | 'all'
   | 'official'
   | 'custom'
+  | 'kindle'
+  | 'physical'
   | 'reading'
   | 'completed'
   | 'favorites'
@@ -82,8 +84,6 @@ export function DynamicLibraryPage({
 }) {
   const [section, setSection] = useState<LibrarySectionTab>('all');
   const [search, setSearch] = useState('');
-  const [planFilter, setPlanFilter] = useState<string>('all');
-  const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
   const [bookFormOpen, setBookFormOpen] = useState(false);
@@ -122,6 +122,8 @@ export function DynamicLibraryPage({
       all: nonArchived.length,
       official: nonArchived.filter(b => b.isOfficial).length,
       custom: nonArchived.filter(b => !b.isOfficial).length,
+      kindle: nonArchived.filter(b => b.formats.includes('kindle')).length,
+      physical: nonArchived.filter(b => b.formats.includes('physical')).length,
       reading: nonArchived.filter(b => b.readingStatus === 'Em andamento').length,
       completed: nonArchived.filter(b => b.readingStatus === 'Concluído').length,
       favorites: nonArchived.filter(b => b.favorite).length,
@@ -138,6 +140,8 @@ export function DynamicLibraryPage({
         if (b.archived) return false;
         if (section === 'official' && !b.isOfficial) return false;
         if (section === 'custom' && b.isOfficial) return false;
+        if (section === 'kindle' && !b.formats.includes('kindle')) return false;
+        if (section === 'physical' && !b.formats.includes('physical')) return false;
         if (section === 'reading' && b.readingStatus !== 'Em andamento') return false;
         if (section === 'completed' && b.readingStatus !== 'Concluído') return false;
         if (section === 'favorites' && !b.favorite) return false;
@@ -145,31 +149,14 @@ export function DynamicLibraryPage({
 
       if (statusFilter !== 'all' && b.readingStatus !== statusFilter) return false;
 
-      if (planFilter !== 'all') {
-        const links = activeLinksByBook.get(b.id) ?? [];
-        const hasPlanLink = links.some(l => l.academicPlanId === planFilter);
-        const isOfficialIn2027 = planFilter === 'plan-official-2027' && b.isOfficial;
-        if (!hasPlanLink && !isOfficialIn2027) return false;
-      }
-
-      if (subjectFilter !== 'all') {
-        const links = activeLinksByBook.get(b.id) ?? [];
-        const linked = links.some(l => l.subjectId === subjectFilter);
-        const subj = subjectById.get(subjectFilter);
-        const officialMatch =
-          subj?.origin === 'official' &&
-          b.isOfficial &&
-          b.disciplineLabel.toLowerCase().includes(subj.name.split(' ')[0].toLowerCase());
-        if (!linked && !officialMatch) return false;
-      }
-
       if (q) {
-        const hay = `${b.title} ${b.author} ${b.isbn} ${b.publisher} ${b.category} ${b.disciplineLabel}`.toLowerCase();
+        const formatText = b.formats.map(format => format === 'kindle' ? 'kindle eletrônico ebook' : 'físico impresso').join(' ');
+        const hay = `${b.title} ${b.author} ${b.isbn} ${b.publisher} ${b.category} ${b.disciplineLabel} ${formatText}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [catalog, section, search, statusFilter, planFilter, subjectFilter, activeLinksByBook, subjectById]);
+  }, [catalog, section, search, statusFilter, activeLinksByBook]);
 
   const openBookDetail = (book: UnifiedBookItem) => {
     setDetailBookId(book.id);
@@ -246,6 +233,8 @@ export function DynamicLibraryPage({
           { id: 'all', label: 'Todas as obras', count: counts.all },
           { id: 'official', label: 'Biblioteca oficial', count: counts.official },
           { id: 'custom', label: 'Minhas obras', count: counts.custom },
+          { id: 'kindle', label: 'Kindle', count: counts.kindle },
+          { id: 'physical', label: 'Físicos', count: counts.physical },
           { id: 'reading', label: 'Em leitura', count: counts.reading },
           { id: 'completed', label: 'Concluídas', count: counts.completed },
           { id: 'favorites', label: 'Favoritos', count: counts.favorites },
@@ -256,28 +245,6 @@ export function DynamicLibraryPage({
       {/* Search & Filters */}
       <div className="ds-filter-bar">
         <TheologySearchBar value={search} onChange={setSearch} placeholder="Buscar por título, autor ou ISBN…" />
-        <select
-          className="th-select"
-          aria-label="Filtrar por plano acadêmico"
-          value={planFilter}
-          onChange={e => setPlanFilter(e.target.value)}
-        >
-          <option value="all">Todos os planos</option>
-          {plans.filter(p => !p.deletedAt).map(p => (
-            <option key={p.id} value={p.id}>{p.year} — {p.title}</option>
-          ))}
-        </select>
-        <select
-          className="th-select"
-          aria-label="Filtrar por disciplina"
-          value={subjectFilter}
-          onChange={e => setSubjectFilter(e.target.value)}
-        >
-          <option value="all">Todas as disciplinas</option>
-          {subjects.filter(s => !s.deletedAt && s.status !== 'archived').map(s => (
-            <option key={s.id} value={s.id}>{s.name}</option>
-          ))}
-        </select>
         <select
           className="th-select"
           aria-label="Filtrar por status de leitura"
@@ -323,6 +290,8 @@ export function DynamicLibraryPage({
                   author={book.author}
                   discipline={linkedSubjects[0] || book.disciplineLabel || book.category}
                   publisher={book.publisher}
+                  coverUrl={book.coverUrl}
+                  formats={book.formats}
                   status={book.readingStatus}
                   progressPercent={book.readingPercent ?? 0}
                   favorite={book.favorite}
@@ -364,6 +333,26 @@ export function DynamicLibraryPage({
       >
         {detailBook && (
           <div className="th-stack-md" data-testid="book-detail-dialog">
+            {detailBook.coverUrl && /^https?:\/\//i.test(detailBook.coverUrl) && (
+              <div
+                style={{
+                  height: 220,
+                  borderRadius: 12,
+                  overflow: 'hidden',
+                  background: 'var(--ds-canvas)',
+                  display: 'grid',
+                  placeItems: 'center',
+                  border: '1px solid var(--ds-border)',
+                }}
+              >
+                <img
+                  src={detailBook.coverUrl}
+                  alt={`Capa de ${detailBook.title}`}
+                  referrerPolicy="no-referrer"
+                  style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                />
+              </div>
+            )}
             <div className="th-between" style={{ flexWrap: 'wrap', gap: 10 }}>
               <div>
                 <div className="th-row-wrap" style={{ gap: 6, marginBottom: 4 }}>
@@ -382,6 +371,8 @@ export function DynamicLibraryPage({
                     {detailBook.readingStatus}
                   </TheologyBadge>
                   {detailBook.hasCustomOverride && <TheologyBadge tone="neutral">Metadados personalizados</TheologyBadge>}
+                  {detailBook.formats.includes('kindle') && <TheologyBadge tone="info">Kindle</TheologyBadge>}
+                  {detailBook.formats.includes('physical') && <TheologyBadge tone="accent">Físico</TheologyBadge>}
                 </div>
                 <p className="t-body-md" style={{ color: 'var(--ds-text-secondary)' }}>
                   <strong>{detailBook.author}</strong>
@@ -451,7 +442,60 @@ export function DynamicLibraryPage({
                 <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Idioma</span>
                 <strong className="t-body-sm" style={{ display: 'block' }}>{detailBook.language || 'Português'}</strong>
               </div>
+              {detailBook.kindleStatus && (
+                <div>
+                  <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Status Kindle</span>
+                  <strong className="t-body-sm" style={{ display: 'block' }}>{detailBook.kindleStatus}</strong>
+                </div>
+              )}
+              {detailBook.physicalNote && (
+                <div>
+                  <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Observação física</span>
+                  <strong className="t-body-sm" style={{ display: 'block' }}>{detailBook.physicalNote}</strong>
+                </div>
+              )}
             </div>
+
+            {detailBook.description && (
+              <TheologyCard compact>
+                <div className="th-stack-sm">
+                  <strong className="t-label-lg">Descrição / Sinopse</strong>
+                  <p
+                    className="t-body-md"
+                    style={{
+                      margin: 0,
+                      lineHeight: 1.65,
+                      color: 'var(--ds-text-secondary)',
+                      whiteSpace: 'pre-wrap',
+                    }}
+                  >
+                    {detailBook.description}
+                  </p>
+                </div>
+              </TheologyCard>
+            )}
+
+            {Object.keys(detailBook.technicalMetadata).length > 0 && (
+              <TheologyCard compact>
+                <div className="th-stack-sm">
+                  <strong className="t-label-lg">Ficha técnica importada</strong>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                      gap: 8,
+                    }}
+                  >
+                    {Object.entries(detailBook.technicalMetadata).map(([label, value]) => (
+                      <div key={label}>
+                        <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>{label}</span>
+                        <strong className="t-body-sm" style={{ display: 'block' }}>{value}</strong>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </TheologyCard>
+            )}
 
             {detailBook.referenceUrl && /^https?:\/\//i.test(detailBook.referenceUrl) && (
               <a

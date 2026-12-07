@@ -37,6 +37,7 @@ import {
   TheologySwitch,
 } from './components';
 import { SemanticIconBox, SubjectIconByKey } from './icons';
+import { importarLivroPorUrl } from '../lib/bookImporter';
 import type {
   AcademicPlanRecord,
   BookReadingStatus,
@@ -1063,6 +1064,7 @@ export interface BookFormSubmitValues {
   readingStatus: BookReadingStatus;
   pagesRead: number | null;
   chaptersCompleted: number;
+  technicalMetadata?: Record<string, string>;
   associateSubjectId?: string;
 }
 
@@ -1103,6 +1105,11 @@ export function TheologyBookForm({
   const [associateSubjectId, setAssociateSubjectId] = useState(defaultSubjectId ?? '');
   const [errors, setErrors] = useState<string[]>([]);
   const [confirmDuplicate, setConfirmDuplicate] = useState(false);
+  const [importUrl, setImportUrl] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [importSuccess, setImportSuccess] = useState('');
+  const [technicalMetadata, setTechnicalMetadata] = useState<Record<string, string>>({});
 
   React.useEffect(() => {
     if (!open) return;
@@ -1126,6 +1133,10 @@ export function TheologyBookForm({
     setAssociateSubjectId(defaultSubjectId ?? '');
     setErrors([]);
     setConfirmDuplicate(false);
+    setImportUrl(initial?.referenceUrl ?? '');
+    setImportError('');
+    setImportSuccess('');
+    setTechnicalMetadata(initial?.technicalMetadata ?? {});
   }, [open, initial, defaultSubjectId]);
 
   const duplicates: DuplicateBookCandidate[] = useMemo(() => {
@@ -1187,8 +1198,52 @@ export function TheologyBookForm({
       readingStatus,
       pagesRead: pagesRead.trim() ? Number(pagesRead) : null,
       chaptersCompleted: Math.max(0, Number(chaptersCompleted) || 0),
+      technicalMetadata,
       associateSubjectId: associateSubjectId || undefined,
     });
+  };
+
+  const handleImportUrl = async () => {
+    const url = importUrl.trim();
+    setImportError('');
+    setImportSuccess('');
+    if (!/^https?:\/\//i.test(url)) {
+      setImportError('Cole um endereço válido iniciando com http:// ou https://.');
+      return;
+    }
+
+    setImporting(true);
+    try {
+      const dados = await importarLivroPorUrl(url);
+      setTitle(dados.titulo);
+      setAuthor(dados.autor);
+      setPublisher(dados.editora || dados.fichaTecnica?.Editora || dados.fichaTecnica?.['Editora:'] || '');
+      setEdition(dados.edicao || dados.fichaTecnica?.Edição || dados.fichaTecnica?.Edicao || '');
+      setIsbn(dados.isbn || dados.fichaTecnica?.ISBN || '');
+      setTotalPages(dados.paginas || dados.fichaTecnica?.Páginas || dados.fichaTecnica?.Paginas || '');
+      setLanguage(dados.idioma || dados.fichaTecnica?.Idioma || 'Português');
+      setCategory(dados.fichaTecnica?.Categorias || dados.fichaTecnica?.Categoria || '');
+      setDescription(dados.sinopse);
+      setCoverUrl(dados.capaUrl);
+      setReferenceUrl(dados.urlOrigem);
+
+      const yearSource = dados.dataPublicacao
+        || dados.edicao
+        || dados.fichaTecnica?.Edição
+        || dados.fichaTecnica?.Edicao
+        || '';
+      const yearMatch = yearSource.match(/\d{4}/);
+      setPublicationYear(yearMatch?.[0] ?? '');
+      setTechnicalMetadata(dados.fichaTecnica ?? {});
+      setImportSuccess(
+        `Dados importados: ${dados.titulo ? 'título, ' : ''}${dados.autor ? 'autor, ' : ''}${dados.capaUrl ? 'capa, ' : ''}${dados.sinopse ? 'sinopse, ' : ''}${dados.isbn ? 'ISBN, ' : ''}${Object.keys(dados.fichaTecnica ?? {}).length ? 'ficha técnica.' : 'metadados disponíveis.'}`
+          .replace(/, metadados/, ', metadados')
+      );
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'Falha ao importar os dados do livro.');
+    } finally {
+      setImporting(false);
+    }
   };
 
   return (
@@ -1209,6 +1264,86 @@ export function TheologyBookForm({
             }}
           >
             Esta obra pertence ao currículo oficial de 2027. Suas alterações serão salvas como metadados pessoais sem modificar o arquivo curricular original.
+          </div>
+        )}
+
+        <TheologyCard compact>
+            <div className="th-stack-sm">
+              <div>
+                <strong className="t-label-lg">Importar dados de uma página do livro</strong>
+                <p className="t-body-sm" style={{ margin: '4px 0 0', color: 'var(--ds-text-secondary)' }}>
+                  Cole o link da editora ou livraria. Título, autor, capa, sinopse e ficha técnica serão preenchidos para revisão.
+                </p>
+              </div>
+              <div className="th-row-wrap" style={{ gap: 8 }}>
+                <input
+                  id="book-import-url"
+                  className="th-input"
+                  style={{ flex: '1 1 280px' }}
+                  type="url"
+                  placeholder="https://www.editorafiel.com.br/providencia-john-piper"
+                  value={importUrl}
+                  onChange={e => setImportUrl(e.target.value)}
+                  disabled={importing}
+                />
+                <TheologyOutlinedButton
+                  type="button"
+                  size="sm"
+                  icon={importing ? <Loader2 size={14} /> : <Link2 size={14} />}
+                  onClick={() => void handleImportUrl()}
+                  disabled={importing}
+                >
+                  {importing ? 'Importando...' : 'Importar dados'}
+                </TheologyOutlinedButton>
+              </div>
+              {importError && (
+                <p role="alert" className="t-body-sm" style={{ margin: 0, color: 'var(--ds-danger)' }}>
+                  {importError}
+                </p>
+              )}
+              {importSuccess && (
+                <p role="status" className="t-body-sm" style={{ margin: 0, color: 'var(--ds-success)' }}>
+                  {importSuccess}
+                </p>
+              )}
+              {Object.keys(technicalMetadata).length > 0 && (
+                <p className="t-body-sm" style={{ margin: 0, color: 'var(--ds-text-secondary)' }}>
+                  Ficha técnica importada: {Object.keys(technicalMetadata).length} campo(s).
+                </p>
+              )}
+            </div>
+        </TheologyCard>
+
+        {coverUrl && /^https?:\/\//i.test(coverUrl) && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 12,
+              padding: 10,
+              borderRadius: 10,
+              border: '1px solid var(--ds-border)',
+              background: 'var(--ds-canvas)',
+            }}
+          >
+            <img
+              src={coverUrl}
+              alt={`Prévia da capa de ${title || 'livro importado'}`}
+              referrerPolicy="no-referrer"
+              style={{
+                width: 72,
+                height: 104,
+                objectFit: 'cover',
+                borderRadius: 6,
+                background: 'var(--ds-surface)',
+              }}
+            />
+            <div className="th-stack-xs">
+              <strong className="t-label-md">Capa do livro</strong>
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                Prévia dos dados importados. Você pode substituir o endereço da capa abaixo.
+              </span>
+            </div>
           </div>
         )}
 
@@ -1350,17 +1485,6 @@ export function TheologyBookForm({
           </div>
         </div>
 
-        <div className="ds-grid-2">
-          <div className="th-stack-xs">
-            <label htmlFor="book-ref" className="t-label-md">Link de referência (https://)</label>
-            <input id="book-ref" className="th-input" placeholder="https://..." value={referenceUrl} onChange={e => setReferenceUrl(e.target.value)} />
-          </div>
-          <div className="th-stack-xs">
-            <label htmlFor="book-cover" className="t-label-md">URL de capa personalizada (https://)</label>
-            <input id="book-cover" className="th-input" placeholder="https://..." value={coverUrl} onChange={e => setCoverUrl(e.target.value)} />
-          </div>
-        </div>
-
         <div className="th-stack-xs">
           <label htmlFor="book-chapters" className="t-label-md">Capítulos ou unidades de leitura (um por linha, opcional)</label>
           <textarea
@@ -1376,7 +1500,7 @@ export function TheologyBookForm({
         <div className="ds-grid-2">
           <div className="th-stack-xs">
             <label htmlFor="book-desc" className="t-label-md">Descrição / Sinopse</label>
-            <textarea id="book-desc" className="th-textarea" rows={2} value={description} onChange={e => setDescription(e.target.value)} />
+            <textarea id="book-desc" className="th-textarea" rows={6} value={description} onChange={e => setDescription(e.target.value)} />
           </div>
           <div className="th-stack-xs">
             <label htmlFor="book-notes" className="t-label-md">Observações pessoais</label>

@@ -428,6 +428,8 @@ export function TheologyBookProgressCard({
   author,
   discipline,
   publisher,
+  coverUrl = '',
+  formats = [],
   location = '',
   usage = '',
   status,
@@ -442,6 +444,8 @@ export function TheologyBookProgressCard({
   author: string;
   discipline: string;
   publisher: string;
+  coverUrl?: string;
+  formats?: ('kindle' | 'physical')[];
   location?: string;
   usage?: string;
   status: 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado';
@@ -459,6 +463,18 @@ export function TheologyBookProgressCard({
   return (
     <article className="th-book-progress-card">
       <div className="th-book-cover" style={{ background: coverGradient }}>
+        {coverUrl && /^https?:\/\//i.test(coverUrl) && (
+          <img
+            className="th-book-cover-image"
+            src={coverUrl}
+            alt={`Capa de ${title}`}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={(event) => {
+              event.currentTarget.style.display = 'none';
+            }}
+          />
+        )}
         <div className="th-between" style={{ alignItems: 'flex-start' }}>
           <span
             style={{
@@ -497,6 +513,20 @@ export function TheologyBookProgressCard({
         >
           <h3 className="th-book-cover-title">{title}</h3>
           <div className="th-book-cover-author">{author || 'Autor conforme bibliografia oficial'}</div>
+          {formats.length > 0 && (
+            <div style={{ display: 'flex', gap: 5, marginTop: 8, flexWrap: 'wrap' }}>
+              {formats.includes('kindle') && (
+                <span style={{ padding: '3px 6px', borderRadius: 6, background: 'rgba(255,255,255,0.18)', fontSize: '0.68rem', fontWeight: 700 }}>
+                  KINDLE
+                </span>
+              )}
+              {formats.includes('physical') && (
+                <span style={{ padding: '3px 6px', borderRadius: 6, background: 'rgba(255,255,255,0.18)', fontSize: '0.68rem', fontWeight: 700 }}>
+                  FÍSICO
+                </span>
+              )}
+            </div>
+          )}
         </button>
       </div>
 

@@ -101,6 +101,7 @@ export type SubjectRecord = {
 };
 
 export type BookReadingStatus = 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado';
+export type BookLibraryFormat = 'kindle' | 'physical';
 
 export type BookReadingHistoryEntry = {
   date: string;
@@ -125,6 +126,10 @@ export type BookRecord = {
   coverUrl: string;
   referenceUrl: string;
   notes: string;
+  technicalMetadata?: Record<string, string>;
+  formats?: BookLibraryFormat[];
+  kindleStatus?: 'Adquirido' | 'Emprestado' | '';
+  physicalNote?: string;
   chapters: string[];
   readingStatus: BookReadingStatus;
   pagesRead: number | null;

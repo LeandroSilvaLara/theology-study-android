@@ -491,6 +491,10 @@ export interface UnifiedBookItem {
   coverUrl: string;
   referenceUrl: string;
   notes: string;
+  technicalMetadata: Record<string, string>;
+  formats: ('kindle' | 'physical')[];
+  kindleStatus: 'Adquirido' | 'Emprestado' | '' | null;
+  physicalNote: string;
   chapters: string[];
   readingStatus: BookRecord['readingStatus'];
   pagesRead: number | null;
@@ -594,6 +598,10 @@ export function buildUnifiedLibraryCatalog(params: {
           ? String(raw['Fonte de confirmação / observação'])
           : ''),
       notes: ov?.notes || String(legacyRec?.note ?? ''),
+      technicalMetadata: ov?.technicalMetadata ?? {},
+      formats: ov?.formats ?? [],
+      kindleStatus: ov?.kindleStatus ?? null,
+      physicalNote: ov?.physicalNote ?? '',
       chapters: ov?.chapters ?? [],
       readingStatus: rawStatus,
       pagesRead: ov?.pagesRead ?? null,
@@ -637,6 +645,10 @@ export function buildUnifiedLibraryCatalog(params: {
       coverUrl: b.coverUrl,
       referenceUrl: b.referenceUrl,
       notes: b.notes,
+      technicalMetadata: b.technicalMetadata ?? {},
+      formats: b.formats ?? [],
+      kindleStatus: b.kindleStatus ?? null,
+      physicalNote: b.physicalNote ?? '',
       chapters: b.chapters,
       readingStatus: effectiveStatus,
       pagesRead: b.pagesRead,

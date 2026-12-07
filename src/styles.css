@@ -1737,6 +1737,28 @@ button.th-subject-card:hover {
   color: #FFFFFF;
   overflow: hidden;
 }
+.th-book-cover-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 28%;
+  z-index: 0;
+}
+.th-book-cover::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: linear-gradient(180deg, rgba(20, 36, 56, 0.18) 0%, rgba(20, 36, 56, 0.1) 35%, rgba(20, 36, 56, 0.94) 100%);
+  pointer-events: none;
+}
+.th-book-cover > .th-between,
+.th-book-cover > button {
+  position: relative;
+  z-index: 2;
+}
 .th-book-cover::before {
   content: '';
   position: absolute;
@@ -1744,6 +1766,7 @@ button.th-subject-card:hover {
   width: 10px;
   background: rgba(0, 0, 0, 0.24);
   border-right: 1px solid rgba(255, 255, 255, 0.16);
+  z-index: 2;
 }
 .th-book-cover-title {
   font-family: var(--ds-font-serif);
