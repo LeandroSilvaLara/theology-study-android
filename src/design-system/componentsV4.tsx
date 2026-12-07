@@ -448,7 +448,7 @@ export function TheologyBookProgressCard({
   formats?: ('kindle' | 'physical')[];
   location?: string;
   usage?: string;
-  status: 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado';
+  status: 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado' | 'Lista de desejos';
   progressPercent: number;
   favorite: boolean;
   onProgressChange?: (nextPercent: number, nextStatus: 'Não iniciado' | 'Em andamento' | 'Concluído') => void;

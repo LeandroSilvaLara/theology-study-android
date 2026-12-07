@@ -18,6 +18,7 @@ export type SyncEntityType =
   | 'flashcard'
   | 'note'
   | 'devotional_journal'
+  | 'favorite'
   | 'preferences';
 
 export type ProgressPayload = {
@@ -100,7 +101,8 @@ export type SubjectRecord = {
   deletedAt?: string | null;
 };
 
-export type BookReadingStatus = 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado';
+export type BookReadingStatus = 'Não iniciado' | 'Em andamento' | 'Concluído' | 'Pausado' | 'Lista de desejos';
+export type BookFormat = 'Físico' | 'Digital' | 'Kindle';
 export type BookLibraryFormat = 'kindle' | 'physical';
 
 export type BookReadingHistoryEntry = {
@@ -127,6 +129,7 @@ export type BookRecord = {
   referenceUrl: string;
   notes: string;
   technicalMetadata?: Record<string, string>;
+  format?: BookFormat;
   formats?: BookLibraryFormat[];
   kindleStatus?: 'Adquirido' | 'Emprestado' | '';
   physicalNote?: string;
@@ -328,6 +331,7 @@ export type UserWebPreferences = {
   weeklyHoursGoal: number;
   weeklyLessonsGoal: number;
   onboardingCompleted: boolean;
+  authPromptDismissed?: boolean;
   sidebarCollapsed: boolean;
   autoSync: boolean;
   allowPrivateNotesSync: boolean;

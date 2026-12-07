@@ -118,13 +118,13 @@ class UserPreferencesDataStore @Inject constructor(
         )
     }
 
-    fun resolvedGoogleWebClientId(overrideValue: String = ""): String =
-        overrideValue.trim().ifBlank { BuildConfig.GOOGLE_WEB_CLIENT_ID.trim() }
+    fun resolvedGoogleWebClientId(overrideValue: String = ""): String {
+        val candidate = overrideValue.trim().ifBlank { BuildConfig.GOOGLE_WEB_CLIENT_ID.trim() }
+        return if (isPlaceholderValue(candidate)) "" else candidate
+    }
 
     fun hasBuildTimeCloudConfig(): Boolean =
-        BuildConfig.SUPABASE_URL.startsWith("https://", ignoreCase = true) &&
-            BuildConfig.SUPABASE_ANON_KEY.isNotBlank() &&
-            !BuildConfig.SUPABASE_ANON_KEY.contains("service_role", ignoreCase = true)
+        isValidPublicSupabaseConfig(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_ANON_KEY)
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.planoPreferencesDataStore.edit { it[Keys.THEME_MODE] = mode.name }
@@ -206,23 +206,76 @@ class UserPreferencesDataStore @Inject constructor(
     }
 
     /**
-     * Armazena apenas a URL pública HTTPS e a chave anônima (anon key) do projeto Supabase.
-     * Nunca aceita nem persiste chaves service_role ou credenciais administrativas.
+     * Armazena apenas a URL pública HTTPS e a chave pública (sb_publishable_ ou anon) do projeto Supabase.
+     * Nunca aceita nem persiste chaves sb_secret_, service_role ou credenciais administrativas.
      */
     suspend fun setSupabaseConfig(url: String, anonKey: String) {
         val cleanUrl = url.trim().trimEnd('/')
         val cleanKey = anonKey.trim()
         if (cleanUrl.isNotEmpty()) {
-            require(cleanUrl.startsWith("https://", ignoreCase = true)) {
+            require(cleanUrl.startsWith("https://", ignoreCase = true) && !isPlaceholderValue(cleanUrl)) {
                 "A URL do Supabase deve utilizar HTTPS seguro (https://...)."
             }
         }
-        require(!cleanKey.contains("service_role", ignoreCase = true)) {
-            "Chaves administrativas (service_role) nunca devem ser configuradas no aplicativo."
+        require(!isForbiddenSupabaseKey(cleanKey)) {
+            "Chaves privadas (sb_secret_ ou service_role) nunca devem ser configuradas no aplicativo."
         }
         context.planoPreferencesDataStore.edit {
             it[Keys.SUPABASE_URL] = cleanUrl
             it[Keys.SUPABASE_ANON_KEY] = cleanKey
+        }
+    }
+
+    companion object {
+        fun isPlaceholderValue(value: String): Boolean {
+            val lower = value.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return lower.contains("seu-projeto") ||
+                lower.contains("sua-chave") ||
+                lower.contains("cole_seu") ||
+                lower.contains("your-project") ||
+                lower.contains("your-anon-key") ||
+                lower.contains("placeholder")
+        }
+
+        fun isForbiddenSupabaseKey(key: String): Boolean {
+            val trimmed = key.trim()
+            if (trimmed.isEmpty()) return false
+            val lower = trimmed.lowercase()
+            if (lower.startsWith("sb_secret_") || lower.contains("sb_secret_") || lower.contains("service_role")) {
+                return true
+            }
+            val parts = trimmed.split(".")
+            if (parts.size == 3 && parts[0].startsWith("eyJ")) {
+                val decoded = runCatching {
+                    String(java.util.Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
+                }.getOrNull().orEmpty()
+                if (decoded.contains("\"role\":\"service_role\"", ignoreCase = true) ||
+                    decoded.contains("\"role\": \"service_role\"", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        fun isValidPublicSupabaseKey(key: String): Boolean {
+            val trimmed = key.trim()
+            if (trimmed.isEmpty() || isPlaceholderValue(trimmed) || isForbiddenSupabaseKey(trimmed)) {
+                return false
+            }
+            if (trimmed.startsWith("sb_publishable_") && trimmed.length >= 24) {
+                return true
+            }
+            val parts = trimmed.split(".")
+            return parts.size == 3 && parts[0].startsWith("eyJ") && trimmed.length >= 40
+        }
+
+        fun isValidPublicSupabaseConfig(url: String, key: String): Boolean {
+            val cleanUrl = url.trim().trimEnd('/')
+            return cleanUrl.startsWith("https://", ignoreCase = true) &&
+                !isPlaceholderValue(cleanUrl) &&
+                isValidPublicSupabaseKey(key)
         }
     }
 }

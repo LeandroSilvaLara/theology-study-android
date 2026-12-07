@@ -79,17 +79,20 @@ Valide o isolamento multiusuário em transação reversível (`BEGIN ... ROLLBAC
 
 ## 5. Injetar Configuração Pública em Build-Time (Zero Config para o Usuário)
 
+> Aceita tanto a chave pública moderna (`sb_publishable_...`) quanto a chave pública `anon` JWT legada. Chaves privadas (`sb_secret_...` ou `service_role`) são rejeitadas automaticamente no Web e no Android.
+
 ### 5.1 Web (`.env` local ou variáveis de ambiente da hospedagem)
 ```bash
 VITE_SUPABASE_URL="https://<SEU-PROJECT-REF>.supabase.co"
-VITE_SUPABASE_ANON_KEY="<SUA-CHAVE-PUBLICA-ANON-KEY>"
+VITE_SUPABASE_ANON_KEY="sb_publishable_<SUA-CHAVE-PUBLICA>"
+# Opcional na Web (obrigatório apenas para Android Credential Manager)
 VITE_GOOGLE_WEB_CLIENT_ID="<SEU-WEB-CLIENT-ID>.apps.googleusercontent.com"
 ```
 
 ### 5.2 Android Local (`~/.gradle/gradle.properties` ou variáveis de ambiente)
 ```properties
 SUPABASE_URL=https://<SEU-PROJECT-REF>.supabase.co
-SUPABASE_ANON_KEY=<SUA-CHAVE-PUBLICA-ANON-KEY>
+SUPABASE_ANON_KEY=sb_publishable_<SUA-CHAVE-PUBLICA>
 GOOGLE_WEB_CLIENT_ID=<SEU-WEB-CLIENT-ID>.apps.googleusercontent.com
 ```
 

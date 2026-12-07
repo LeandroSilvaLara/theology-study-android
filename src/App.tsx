@@ -259,6 +259,7 @@ export default function App() {
   const [oauthErrorNotice, setOauthErrorNotice] = useState('');
 
   const syncTimer = useRef<number | null>(null);
+  const initialSyncedUserRef = useRef<string | null>(null);
 
   // Load all persisted Dexie v3 data for current scope (and idempotently seed official 2027 plan & subjects)
   const refreshAllData = useCallback(async () => {
@@ -547,6 +548,7 @@ export default function App() {
           }
         }
       } else {
+        initialSyncedUserRef.current = null;
         setGuestMigration(null);
       }
     };
@@ -834,11 +836,22 @@ export default function App() {
     setSyncStatusOverride('syncing');
     setSyncMessage('Sincronizando planos, disciplinas, biblioteca e progresso com a nuvem…');
     try {
-      const result = await syncProgress(authUser.id, {
-        allowPrivateNotesSync: prefs.allowPrivateNotesSync,
-        allowJournalSync: prefs.allowJournalSync,
+      const result = await syncProgress(
+        authUser.id,
+        {
+          displayName: prefs.displayName,
+          activePlanId: prefs.activePlanId,
+          autoSync: prefs.autoSync,
+          allowPrivateNotesSync: prefs.allowPrivateNotesSync,
+          allowJournalSync: prefs.allowJournalSync,
+          updatedAt: prefs.updatedAt,
+        },
+        authUser,
+      );
+      await updatePrefs({
+        ...(result.profilePatch ?? {}),
+        lastSyncedAt: new Date().toISOString(),
       });
-      await updatePrefs({ lastSyncedAt: new Date().toISOString() });
       await refreshAllData();
       setSyncStatusOverride('synced');
       setSyncMessage(
@@ -851,7 +864,26 @@ export default function App() {
     } finally {
       setSyncBusy(false);
     }
-  }, [authUser, isOnline, prefs.allowJournalSync, prefs.allowPrivateNotesSync, refreshAllData, updatePrefs]);
+  }, [
+    authUser,
+    isOnline,
+    prefs.activePlanId,
+    prefs.allowJournalSync,
+    prefs.allowPrivateNotesSync,
+    prefs.autoSync,
+    prefs.displayName,
+    prefs.updatedAt,
+    refreshAllData,
+    updatePrefs,
+  ]);
+
+  // Automatic initial pull/push when a Google session becomes active and no guest migration choice is pending
+  useEffect(() => {
+    if (!authUser || !supabase || !isOnline || !prefsHydrated || syncBusy || guestMigration) return;
+    if (initialSyncedUserRef.current === authUser.id) return;
+    initialSyncedUserRef.current = authUser.id;
+    void performSync();
+  }, [authUser, isOnline, prefsHydrated, syncBusy, guestMigration, performSync]);
 
   // Auto-sync when regaining network connectivity
   useEffect(() => {

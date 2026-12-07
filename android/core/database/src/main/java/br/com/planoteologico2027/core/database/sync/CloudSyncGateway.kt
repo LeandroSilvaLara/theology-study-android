@@ -72,6 +72,21 @@ import kotlin.math.min
  * - Jamais envia anotações privadas ou diário devocional sem consentimento explícito do estudante.
  */
 @Serializable
+data class RemoteUserProfileRow(
+    @SerialName("user_id") val userId: String,
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("google_email") val googleEmail: String = "",
+    @SerialName("google_name") val googleName: String = "",
+    @SerialName("avatar_url") val avatarUrl: String = "",
+    @SerialName("active_plan_id") val activePlanId: String = OFFICIAL_PLAN_2027_ID,
+    @SerialName("auto_sync") val autoSync: Boolean = true,
+    @SerialName("allow_private_notes_sync") val allowPrivateNotesSync: Boolean = false,
+    @SerialName("allow_journal_sync") val allowJournalSync: Boolean = false,
+    val version: Int = 1,
+    @SerialName("updated_at") val updatedAt: String
+)
+
+@Serializable
 data class RemoteUserProgressRow(
     @SerialName("user_id") val userId: String,
     @SerialName("entity_type") val entityType: String,
@@ -314,20 +329,21 @@ class SupabaseCloudSyncGateway @Inject constructor(
 
     override suspend fun isBackendConfigured(): Boolean {
         val prefs = preferencesDataStore.preferences.first()
-        return prefs.supabaseUrl.startsWith("https://", ignoreCase = true) &&
-            prefs.supabaseAnonKey.isNotBlank() &&
-            !prefs.supabaseAnonKey.contains("service_role", ignoreCase = true)
+        return UserPreferencesDataStore.isValidPublicSupabaseConfig(
+            prefs.supabaseUrl,
+            prefs.supabaseAnonKey
+        )
     }
 
     private suspend fun requireValidConfig(): Pair<String, String> {
         val prefs = preferencesDataStore.preferences.first()
         val url = prefs.supabaseUrl.trim().trimEnd('/')
         val key = prefs.supabaseAnonKey.trim()
-        require(url.startsWith("https://", ignoreCase = true) && key.isNotBlank()) {
-            "Sincronização em nuvem indisponível neste build: modo offline ativo."
+        require(!UserPreferencesDataStore.isForbiddenSupabaseKey(key)) {
+            "Chave privada (sb_secret_ ou service_role) detectada e bloqueada por segurança."
         }
-        require(!key.contains("service_role", ignoreCase = true)) {
-            "Chave service_role detectada e bloqueada por segurança."
+        require(UserPreferencesDataStore.isValidPublicSupabaseConfig(url, key)) {
+            "Sincronização em nuvem indisponível neste build: modo offline ativo."
         }
         return url to key
     }
@@ -512,15 +528,41 @@ class SupabaseCloudSyncGateway @Inject constructor(
             _syncState.value = CloudSyncState.Syncing
             val prefs = preferencesDataStore.preferences.first()
             val now = System.currentTimeMillis()
+            val nowIso = Instant.ofEpochMilli(now).toString()
+
+            // 0. Sync 8ª tabela: public.user_profiles (on_conflict=user_id)
+            runSuspendCatching {
+                val profileRow = RemoteUserProfileRow(
+                    userId = activeSession.userId,
+                    displayName = prefs.onboardingProfile.displayName.ifBlank { activeSession.displayName },
+                    googleEmail = activeSession.email,
+                    googleName = activeSession.displayName,
+                    avatarUrl = activeSession.avatarUrl.orEmpty(),
+                    activePlanId = OFFICIAL_PLAN_2027_ID,
+                    autoSync = true,
+                    allowPrivateNotesSync = prefs.syncPrivacy.allowPrivateNotesSync,
+                    allowJournalSync = prefs.syncPrivacy.allowDevotionalJournalSync,
+                    version = 1,
+                    updatedAt = nowIso
+                )
+                postUpsert(
+                    "$baseUrl/rest/v1/user_profiles?on_conflict=user_id",
+                    anonKey,
+                    activeSession.accessToken,
+                    json.encodeToString(listOf(profileRow))
+                )
+            }
+
             val eligible = userProgressDao.getEligibleSyncItems(now)
             val orderedEligible = eligible.sortedBy { outboxDependencyOrder(it.entityType) }
+            val ensuredPlanIds = mutableSetOf<String>()
 
             var pushed = 0
             for (item in orderedEligible) {
                 if (!TimestampConflictResolver.isAllowedToSync(item.entityType, item.isPrivateContent, prefs.syncPrivacy)) {
                     continue
                 }
-                val pushSuccess = pushOutboxItem(baseUrl, anonKey, activeSession, item)
+                val pushSuccess = pushOutboxItem(baseUrl, anonKey, activeSession, item, ensuredPlanIds)
                 if (pushSuccess) {
                     userProgressDao.markSynced(item.entityKey, System.currentTimeMillis())
                     pushed++
@@ -583,11 +625,48 @@ class SupabaseCloudSyncGateway @Inject constructor(
         else -> 5
     }
 
+    private suspend fun ensureParentPlanRemote(
+        baseUrl: String,
+        anonKey: String,
+        session: CloudAuthSession,
+        planId: String,
+        ensuredPlanIds: MutableSet<String>
+    ) {
+        if (planId.isBlank() || ensuredPlanIds.contains(planId)) return
+        val local = dynamicPlanDao.getPlanByIdIncludingDeleted(planId)
+        val origin = when {
+            planId == OFFICIAL_PLAN_2027_ID -> "official_2027"
+            local?.type == "duplicated" -> "duplicated"
+            local?.type == "official" -> "official_2027"
+            else -> "empty"
+        }
+        val row = RemoteAcademicPlanRow(
+            id = planId,
+            userId = session.userId,
+            year = (local?.year ?: 2027).coerceIn(2000, 2150),
+            title = local?.title ?: "Plano Teológico 2027",
+            description = local?.description.orEmpty(),
+            startDate = local?.startDateIso?.takeIf { it.length == 10 } ?: "2027-01-01",
+            endDate = local?.endDateIso?.takeIf { it.length == 10 } ?: "2027-12-31",
+            origin = origin,
+            sourcePlanId = local?.sourcePlanId,
+            status = if (local?.status == "archived") "archived" else "active",
+            includeOfficialDevotionals = local?.includeDevotional ?: true,
+            version = local?.version ?: 1,
+            deletedAt = local?.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
+            updatedAt = Instant.ofEpochMilli(local?.updatedAtEpochMillis ?: System.currentTimeMillis()).toString()
+        )
+        if (postUpsert("$baseUrl/rest/v1/academic_plans?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))) {
+            ensuredPlanIds.add(planId)
+        }
+    }
+
     private suspend fun pushOutboxItem(
         baseUrl: String,
         anonKey: String,
         session: CloudAuthSession,
-        item: SyncQueueEntity
+        item: SyncQueueEntity,
+        ensuredPlanIds: MutableSet<String>
     ): Boolean {
         val updatedIso = Instant.ofEpochMilli(item.updatedAtEpochMillis).toString()
         val deletedIso = if (item.isDeleted) updatedIso else null
@@ -603,11 +682,11 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 val row = RemoteAcademicPlanRow(
                     id = item.entityId,
                     userId = session.userId,
-                    year = local?.year ?: 2027,
+                    year = (local?.year ?: 2027).coerceIn(2000, 2150),
                     title = local?.title ?: "Plano Teológico",
                     description = local?.description.orEmpty(),
-                    startDate = local?.startDateIso ?: "2027-01-01",
-                    endDate = local?.endDateIso ?: "2027-12-31",
+                    startDate = local?.startDateIso?.takeIf { it.length == 10 } ?: "2027-01-01",
+                    endDate = local?.endDateIso?.takeIf { it.length == 10 } ?: "2027-12-31",
                     origin = origin,
                     sourcePlanId = local?.sourcePlanId,
                     status = if (local?.status == "archived") "archived" else "active",
@@ -616,18 +695,21 @@ class SupabaseCloudSyncGateway @Inject constructor(
                     deletedAt = deletedIso ?: local?.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
                     updatedAt = updatedIso
                 )
-                postUpsert("$baseUrl/rest/v1/academic_plans?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))
+                postUpsert("$baseUrl/rest/v1/academic_plans?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row))).also { ok ->
+                    if (ok) ensuredPlanIds.add(item.entityId)
+                }
             }
 
             "subject" -> {
                 val local = dynamicPlanDao.getSubjectByIdIncludingDeleted(item.entityId) ?: return true
+                ensureParentPlanRemote(baseUrl, anonKey, session, local.academicPlanId, ensuredPlanIds)
                 val row = RemoteSubjectRow(
                     id = local.id,
                     userId = session.userId,
                     academicPlanId = local.academicPlanId,
                     name = local.name,
                     description = local.description,
-                    plannedHours = (local.weeklyGoalHours * 48.0).toInt(),
+                    plannedHours = (local.weeklyGoalHours * 48.0).toInt().takeIf { it >= 0 },
                     color = local.colorHex,
                     iconKey = local.iconKey,
                     sortOrder = local.sortOrder,
@@ -649,9 +731,9 @@ class SupabaseCloudSyncGateway @Inject constructor(
                     author = local.author,
                     publisher = local.publisher,
                     edition = local.edition,
-                    publicationYear = local.publicationYear,
+                    publicationYear = local.publicationYear?.takeIf { it in 1400..2100 },
                     isbn = local.isbn,
-                    totalPages = local.totalPages,
+                    totalPages = local.totalPages?.takeIf { it > 0 },
                     language = local.language,
                     category = local.category,
                     description = local.description,
@@ -660,8 +742,8 @@ class SupabaseCloudSyncGateway @Inject constructor(
                     notes = local.personalNotes,
                     bookFormat = normalizeBookFormat(local.bookFormat),
                     readingStatus = mapBookStatusToSupabase(local.status),
-                    pagesRead = local.pagesRead,
-                    chaptersCompleted = local.chaptersRead ?: 0,
+                    pagesRead = local.pagesRead?.takeIf { it >= 0 },
+                    chaptersCompleted = (local.chaptersRead ?: 0).coerceAtLeast(0),
                     favorite = local.isFavorite,
                     archived = local.isArchived,
                     origin = if (local.officialBookId != null) "official_override" else "custom",
@@ -675,6 +757,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
 
             "subject_book" -> {
                 val local = dynamicPlanDao.getSubjectBookByIdIncludingDeleted(item.entityId) ?: return true
+                ensureParentPlanRemote(baseUrl, anonKey, session, local.academicPlanId, ensuredPlanIds)
                 val row = RemoteSubjectBookRow(
                     id = local.id,
                     userId = session.userId,
@@ -699,6 +782,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
 
             "custom_lesson" -> {
                 val local = dynamicPlanDao.getCustomLessonByIdIncludingDeleted(item.entityId) ?: return true
+                ensureParentPlanRemote(baseUrl, anonKey, session, local.academicPlanId, ensuredPlanIds)
                 val normalizedType = local.type.takeIf { it in setOf("Aula", "Revisão", "Seminário", "Prática") } ?: "Aula"
                 val row = RemoteCustomLessonRow(
                     id = local.id,
@@ -721,6 +805,7 @@ class SupabaseCloudSyncGateway @Inject constructor(
 
             "custom_assignment" -> {
                 val local = dynamicPlanDao.getCustomAssignmentByIdIncludingDeleted(item.entityId) ?: return true
+                ensureParentPlanRemote(baseUrl, anonKey, session, local.academicPlanId, ensuredPlanIds)
                 val row = RemoteCustomAssignmentRow(
                     id = local.id,
                     userId = session.userId,

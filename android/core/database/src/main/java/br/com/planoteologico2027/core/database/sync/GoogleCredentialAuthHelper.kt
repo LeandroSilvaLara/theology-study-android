@@ -37,10 +37,14 @@ class GoogleCredentialAuthHelper @Inject constructor() {
         switchAccount: Boolean = false
     ): Result<GoogleIdTokenPayload> {
         val cleanClientId = webClientId.trim()
-        if (cleanClientId.isBlank() || !cleanClientId.endsWith(".apps.googleusercontent.com")) {
+        val lowerClientId = cleanClientId.lowercase()
+        val isPlaceholder = lowerClientId.contains("cole_seu") ||
+            lowerClientId.contains("seu-client-id") ||
+            lowerClientId.contains("placeholder")
+        if (cleanClientId.isBlank() || isPlaceholder || !cleanClientId.endsWith(".apps.googleusercontent.com")) {
             return Result.failure(
                 IllegalStateException(
-                    "Login com Google indisponível neste build: a sincronização em nuvem ainda não foi habilitada pelo administrador."
+                    "Login com Google indisponível neste build: configure um GOOGLE_WEB_CLIENT_ID válido (.apps.googleusercontent.com)."
                 )
             )
         }

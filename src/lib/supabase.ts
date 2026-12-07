@@ -8,6 +8,8 @@ import {
   recordKey,
   type AcademicPlanRecord,
   type BookFormat,
+  type BookLibraryFormat,
+  type BookReadingStatus,
   type BookRecord,
   type CustomAssignmentRecord,
   type CustomLessonRecord,
@@ -19,30 +21,32 @@ import {
   type ProgressRecord,
   type StudySessionRecord,
   type SubjectBookCrossRef,
+  type SubjectBookPriority,
+  type SubjectBookReadingType,
   type SubjectRecord,
   type SyncEntityType,
   type TheologicalNote,
   type UserWebPreferences,
 } from './db';
-import { computeBackoffMs, resolveSyncConflict } from './planEngine';
+import { computeBackoffMs, createOfficial2027Plan, resolveSyncConflict } from './planEngine';
+import { validateSupabasePublicConfig } from './supabaseConfig';
 
-const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
+const rawSupabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
+const rawSupabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
 
-export const cloudConfigured = Boolean(
-  url &&
-    anonKey &&
-    url.startsWith('https://') &&
-    !anonKey.toLowerCase().includes('service_role'),
-);
+export const supabaseConfigValidation = validateSupabasePublicConfig(rawSupabaseUrl, rawSupabaseAnonKey);
+export const cloudConfigured = supabaseConfigValidation.configured;
+export const supabaseConfigError = supabaseConfigValidation.rejectionReason;
+export const supabasePublicKeyFormat = supabaseConfigValidation.keyFormat;
 
 export const supabase: SupabaseClient | null = cloudConfigured
-  ? createClient(url!, anonKey!, {
+  ? createClient(supabaseConfigValidation.url, supabaseConfigValidation.key, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
         flowType: 'pkce',
+        storageKey: 'plano-teologico-auth',
       },
     })
   : null;
@@ -64,6 +68,14 @@ export type CloudSyncVisualState =
   | 'syncing'
   | 'synced'
   | 'error';
+
+export interface SyncProfilePatch {
+  displayName?: string;
+  activePlanId?: string;
+  autoSync?: boolean;
+  allowPrivateNotesSync?: boolean;
+  allowJournalSync?: boolean;
+}
 
 export function mapSupabaseUser(user: SupabaseAuthUser | null | undefined): AuthenticatedGoogleUser | null {
   if (!user) return null;
@@ -110,6 +122,7 @@ export function consumeOAuthRedirectError(): string | null {
     cleanUrl.searchParams.delete('error');
     cleanUrl.searchParams.delete('error_code');
     cleanUrl.searchParams.delete('error_description');
+    cleanUrl.searchParams.delete('code');
     if (cleanUrl.hash.includes('error=')) {
       cleanUrl.hash = '';
     }
@@ -133,7 +146,8 @@ export function consumeOAuthRedirectError(): string | null {
 export async function signInWithGoogle(options?: { switchAccount?: boolean }): Promise<void> {
   if (!supabase) {
     throw new Error(
-      'A sincronização em nuvem ainda não está ativada nesta compilação. Você pode continuar usando todos os recursos no modo local offline.',
+      supabaseConfigError ||
+        'A sincronização em nuvem ainda não está ativada nesta compilação. Você pode continuar usando todos os recursos no modo local offline.',
     );
   }
   const redirectTo =
@@ -185,17 +199,17 @@ export async function inspectGuestMigrationNeed(userId: string): Promise<GuestMi
     db.academicPlans
       .where('scope')
       .equals('guest')
-      .filter(p => p.id !== OFFICIAL_PLAN_2027_ID && !p.deletedAt)
+      .filter((p) => p.id !== OFFICIAL_PLAN_2027_ID && !p.deletedAt)
       .count(),
     db.subjects
       .where('scope')
       .equals('guest')
-      .filter(s => s.origin === 'custom' && !s.deletedAt)
+      .filter((s) => s.origin === 'custom' && !s.deletedAt)
       .count(),
-    db.customBooks.where('scope').equals('guest').filter(b => !b.deletedAt).count(),
-    db.subjectBooks.where('scope').equals('guest').filter(sb => !sb.deletedAt).count(),
-    db.customLessons.where('scope').equals('guest').filter(l => !l.deletedAt).count(),
-    db.customAssignments.where('scope').equals('guest').filter(a => !a.deletedAt).count(),
+    db.customBooks.where('scope').equals('guest').filter((b) => !b.deletedAt).count(),
+    db.subjectBooks.where('scope').equals('guest').filter((sb) => !sb.deletedAt).count(),
+    db.customLessons.where('scope').equals('guest').filter((l) => !l.deletedAt).count(),
+    db.customAssignments.where('scope').equals('guest').filter((a) => !a.deletedAt).count(),
     db.notes.where('scope').equals('guest').count(),
     db.journal.where('scope').equals('guest').count(),
     db.studySessions.where('scope').equals('guest').count(),
@@ -219,12 +233,19 @@ export async function inspectGuestMigrationNeed(userId: string): Promise<GuestMi
 
   let remoteItemsCount = 0;
   if (supabase) {
-    const [rProg, rPlans, rBooks] = await Promise.all([
+    const [rProg, rPlans, rSubj, rBooks, rLessons] = await Promise.all([
       supabase.from('user_progress').select('entity_id', { count: 'exact', head: true }).eq('user_id', userId),
       supabase.from('academic_plans').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+      supabase.from('subjects').select('id', { count: 'exact', head: true }).eq('user_id', userId),
       supabase.from('books').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+      supabase.from('custom_lessons').select('id', { count: 'exact', head: true }).eq('user_id', userId),
     ]);
-    remoteItemsCount = (rProg.count ?? 0) + (rPlans.count ?? 0) + (rBooks.count ?? 0);
+    remoteItemsCount =
+      (rProg.count ?? 0) +
+      (rPlans.count ?? 0) +
+      (rSubj.count ?? 0) +
+      (rBooks.count ?? 0) +
+      (rLessons.count ?? 0);
   }
 
   return {
@@ -493,10 +514,157 @@ type RemoteProgress = {
   updated_at: string;
 };
 
-function sanitizeBookFormat(value: unknown): BookFormat {
+type RemoteUserProfile = {
+  user_id: string;
+  display_name?: string | null;
+  google_email?: string | null;
+  google_name?: string | null;
+  avatar_url?: string | null;
+  active_plan_id?: string | null;
+  auto_sync?: boolean | null;
+  allow_private_notes_sync?: boolean | null;
+  allow_journal_sync?: boolean | null;
+  version?: number | null;
+  updated_at?: string | null;
+};
+
+// ============================================================================
+// PostgreSQL CHECK-constraint & FK dependency helpers (exported for unit tests)
+// ============================================================================
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function outboxDependencyRank(entityType: SyncEntityType): number {
+  switch (entityType) {
+    case 'preferences':
+      return 0;
+    case 'academic_plan':
+      return 1;
+    case 'subject':
+      return 2;
+    case 'book':
+      return 3;
+    case 'subject_book':
+      return 4;
+    case 'custom_lesson':
+      return 5;
+    case 'custom_assignment':
+      return 6;
+    default:
+      return 7;
+  }
+}
+
+export function sanitizeIsoDateOrNull(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, 10);
+  return ISO_DATE_RE.test(trimmed) ? trimmed : null;
+}
+
+export function sanitizeRequiredIsoDate(value: unknown, fallback: string): string {
+  return sanitizeIsoDateOrNull(value) ?? fallback;
+}
+
+export function sanitizePositiveIntOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const rounded = Math.round(value);
+  return rounded > 0 ? rounded : null;
+}
+
+export function sanitizeNonNegativeIntOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const rounded = Math.round(value);
+  return rounded >= 0 ? rounded : null;
+}
+
+export function sanitizePublicationYearOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const rounded = Math.round(value);
+  return rounded >= 1400 && rounded <= 2100 ? rounded : null;
+}
+
+export function sanitizePlanYear(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 2027;
+  const rounded = Math.round(value);
+  return Math.min(2150, Math.max(2000, rounded));
+}
+
+export function sanitizeDurationMinutes(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 90;
+  return Math.min(600, Math.max(5, Math.round(value)));
+}
+
+export function sanitizePercent(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, Math.round(value)));
+}
+
+export function sanitizeBookFormat(value: unknown, formats?: BookLibraryFormat[]): BookFormat {
   if (value === 'Digital' || value === 'Kindle' || value === 'Físico') return value;
+  if (Array.isArray(formats) && formats.length > 0) {
+    if (formats.includes('kindle') && !formats.includes('physical')) return 'Kindle';
+    if (formats.includes('kindle') && formats.includes('physical')) return 'Kindle';
+    if (formats.includes('physical')) return 'Físico';
+  }
   return 'Físico';
 }
+
+export function mapRemoteBookFormatToLibraryFormats(
+  bookFormat: unknown,
+  existingFormats?: BookLibraryFormat[],
+): BookLibraryFormat[] | undefined {
+  if (Array.isArray(existingFormats) && existingFormats.length > 0) {
+    return existingFormats;
+  }
+  if (bookFormat === 'Kindle' || bookFormat === 'Digital') return ['kindle'];
+  if (bookFormat === 'Físico') return ['physical'];
+  return undefined;
+}
+
+export function sanitizeReadingStatus(value: unknown): BookReadingStatus {
+  if (
+    value === 'Não iniciado' ||
+    value === 'Em andamento' ||
+    value === 'Concluído' ||
+    value === 'Pausado' ||
+    value === 'Lista de desejos'
+  ) {
+    return value;
+  }
+  if (value === 'Lendo') return 'Em andamento';
+  return 'Não iniciado';
+}
+
+export function sanitizeLessonType(value: unknown): CustomLessonRecord['lessonType'] {
+  if (value === 'Aula' || value === 'Revisão' || value === 'Seminário' || value === 'Prática') {
+    return value;
+  }
+  return 'Aula';
+}
+
+export function sanitizeSubjectBookPriority(value: unknown): SubjectBookPriority {
+  if (value === 'alta' || value === 'media' || value === 'baixa') return value;
+  return 'media';
+}
+
+export function sanitizeSubjectBookReadingType(value: unknown): SubjectBookReadingType {
+  if (value === 'obrigatoria' || value === 'complementar') return value;
+  return 'obrigatoria';
+}
+
+const ALLOWED_PROGRESS_ENTITY_TYPES = new Set([
+  'lesson',
+  'devotional',
+  'assignment',
+  'book',
+  'study_session',
+  'flashcard',
+  'note',
+  'devotional_journal',
+  'favorite',
+  'quiz_attempt',
+  'preferences',
+]);
 
 /**
  * Resolve o registro completo autoritativo do Dexie antes de enviar ao Supabase,
@@ -562,16 +730,215 @@ async function hydrateAssignmentForPush(
   return null;
 }
 
+function buildPlanUpsertRow(p: AcademicPlanRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+  const year = sanitizePlanYear(p.year);
+  return {
+    id: p.id,
+    user_id: userId,
+    year,
+    title: p.title?.trim() || `Plano Teológico ${year}`,
+    description: p.description ?? '',
+    start_date: sanitizeRequiredIsoDate(p.startDate, `${year}-01-01`),
+    end_date: sanitizeRequiredIsoDate(p.endDate, `${year}-12-31`),
+    weekly_hours_goal: Math.max(0, Number(p.weeklyHoursGoal ?? 7.5) || 0),
+    weekly_lessons_goal: Math.max(0, Math.round(Number(p.weeklyLessonsGoal ?? 5) || 0)),
+    origin:
+      p.origin === 'official_2027' ||
+      p.origin === 'empty' ||
+      p.origin === 'template_official' ||
+      p.origin === 'duplicated'
+        ? p.origin
+        : 'empty',
+    source_plan_id: p.sourcePlanId ?? null,
+    status: p.status === 'archived' ? 'archived' : 'active',
+    include_official_devotionals: Boolean(p.includeOfficialDevotionals),
+    version: Math.max(versionOverride ?? 1, p.version ?? 1),
+    deleted_at: deletedAtOverride ?? p.deletedAt ?? null,
+    updated_at: p.updatedAt || new Date().toISOString(),
+  };
+}
+
+function buildSubjectUpsertRow(s: SubjectRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+  return {
+    id: s.id,
+    user_id: userId,
+    academic_plan_id: s.academicPlanId,
+    name: s.name?.trim() || 'Disciplina',
+    description: s.description ?? '',
+    knowledge_area: s.knowledgeArea ?? '',
+    planned_hours:
+      typeof s.plannedHours === 'number' && Number.isFinite(s.plannedHours) && s.plannedHours >= 0
+        ? s.plannedHours
+        : null,
+    learning_objectives: s.learningObjectives ?? '',
+    color: s.color || '#5275C8',
+    icon_key: s.iconKey || 'book',
+    sort_order: Math.round(Number(s.sortOrder ?? 0) || 0),
+    origin: s.origin === 'official' ? 'official' : 'custom',
+    official_discipline_key: s.officialDisciplineKey ?? null,
+    status: s.status === 'archived' ? 'archived' : 'active',
+    version: Math.max(versionOverride ?? 1, s.version ?? 1),
+    deleted_at: deletedAtOverride ?? s.deletedAt ?? null,
+    updated_at: s.updatedAt || new Date().toISOString(),
+  };
+}
+
+function buildBookUpsertRow(b: BookRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+  return {
+    id: b.id,
+    user_id: userId,
+    title: b.title?.trim() || 'Obra sem título',
+    author: b.author?.trim() || 'Autor não informado',
+    publisher: b.publisher ?? '',
+    edition: b.edition ?? '',
+    publication_year: sanitizePublicationYearOrNull(b.publicationYear),
+    isbn: b.isbn ?? '',
+    total_pages: sanitizePositiveIntOrNull(b.totalPages),
+    language: b.language || 'Português',
+    category: b.category ?? '',
+    book_format: sanitizeBookFormat(b.format, b.formats),
+    description: b.description ?? '',
+    cover_url: b.coverUrl ?? '',
+    reference_url: b.referenceUrl ?? '',
+    notes: b.notes ?? '',
+    chapters: Array.isArray(b.chapters) ? b.chapters : [],
+    reading_status: sanitizeReadingStatus(b.readingStatus),
+    pages_read: sanitizeNonNegativeIntOrNull(b.pagesRead),
+    chapters_completed: Math.max(0, Math.round(Number(b.chaptersCompleted ?? 0) || 0)),
+    started_at: b.startedAt ?? null,
+    completed_at: b.completedAt ?? null,
+    reading_history: Array.isArray(b.readingHistory) ? b.readingHistory : [],
+    favorite: Boolean(b.favorite),
+    archived: Boolean(b.archived),
+    origin: b.origin === 'official_override' ? 'official_override' : 'custom',
+    official_book_id: b.officialBookId ?? null,
+    version: Math.max(versionOverride ?? 1, b.version ?? 1),
+    deleted_at: deletedAtOverride ?? b.deletedAt ?? null,
+    updated_at: b.updatedAt || new Date().toISOString(),
+  };
+}
+
 /**
- * RF02: Sincronização completa bidirecional com Outbox (retry + backoff exponencial + tombstones + RLS).
- * Utiliza chaves compostas `(user_id, id)` nas tabelas normalizadas v3 para garantir isolamento multiusuário total.
+ * Sincroniza bidirecionalmente a tabela `public.user_profiles` (8ª tabela do schema RLS).
+ * Nunca expõe segredos e respeita isolamento por `user_id = auth.uid()`.
+ */
+export async function syncUserProfile(
+  user: AuthenticatedGoogleUser,
+  prefs?: Partial<UserWebPreferences>,
+): Promise<SyncProfilePatch | null> {
+  if (!supabase) return null;
+  const nowIso = new Date().toISOString();
+
+  const { data: remoteRow, error: readErr } = await supabase
+    .from('user_profiles')
+    .select(
+      'user_id,display_name,google_email,google_name,avatar_url,active_plan_id,auto_sync,allow_private_notes_sync,allow_journal_sync,version,updated_at',
+    )
+    .eq('user_id', user.id)
+    .maybeSingle<RemoteUserProfile>();
+  if (readErr) throw readErr;
+
+  const localUpdatedMs = prefs?.updatedAt ? Date.parse(prefs.updatedAt) : 0;
+  const remoteUpdatedMs = remoteRow?.updated_at ? Date.parse(remoteRow.updated_at) : 0;
+
+  if (remoteRow && remoteUpdatedMs > localUpdatedMs && localUpdatedMs > 0) {
+    // Atualiza apenas identidade Google se mudou e retorna preferências remotas mais recentes
+    if (
+      remoteRow.google_email !== user.email ||
+      remoteRow.google_name !== user.fullName ||
+      remoteRow.avatar_url !== (user.avatarUrl ?? '')
+    ) {
+      await supabase.from('user_profiles').upsert(
+        {
+          user_id: user.id,
+          display_name: remoteRow.display_name || user.fullName,
+          google_email: user.email,
+          google_name: user.fullName,
+          avatar_url: user.avatarUrl ?? '',
+          active_plan_id: remoteRow.active_plan_id || OFFICIAL_PLAN_2027_ID,
+          auto_sync: remoteRow.auto_sync ?? true,
+          allow_private_notes_sync: remoteRow.allow_private_notes_sync ?? false,
+          allow_journal_sync: remoteRow.allow_journal_sync ?? false,
+          version: (remoteRow.version ?? 1) + 1,
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id' },
+      );
+    }
+
+    return {
+      displayName: remoteRow.display_name || undefined,
+      activePlanId: remoteRow.active_plan_id || undefined,
+      autoSync: typeof remoteRow.auto_sync === 'boolean' ? remoteRow.auto_sync : undefined,
+      allowPrivateNotesSync:
+        typeof remoteRow.allow_private_notes_sync === 'boolean' ? remoteRow.allow_private_notes_sync : undefined,
+      allowJournalSync:
+        typeof remoteRow.allow_journal_sync === 'boolean' ? remoteRow.allow_journal_sync : undefined,
+    };
+  }
+
+  const nextVersion = Math.max(1, (remoteRow?.version ?? 0) + 1);
+  const { error: writeErr } = await supabase.from('user_profiles').upsert(
+    {
+      user_id: user.id,
+      display_name: (prefs?.displayName && prefs.displayName.trim()) || user.fullName,
+      google_email: user.email,
+      google_name: user.fullName,
+      avatar_url: user.avatarUrl ?? '',
+      active_plan_id: prefs?.activePlanId || remoteRow?.active_plan_id || OFFICIAL_PLAN_2027_ID,
+      auto_sync: prefs?.autoSync ?? remoteRow?.auto_sync ?? true,
+      allow_private_notes_sync: prefs?.allowPrivateNotesSync ?? remoteRow?.allow_private_notes_sync ?? false,
+      allow_journal_sync: prefs?.allowJournalSync ?? remoteRow?.allow_journal_sync ?? false,
+      version: nextVersion,
+      updated_at: prefs?.updatedAt || nowIso,
+    },
+    { onConflict: 'user_id' },
+  );
+  if (writeErr) throw writeErr;
+
+  if (remoteRow && !prefs?.displayName && remoteRow.display_name) {
+    return {
+      displayName: remoteRow.display_name,
+      activePlanId: remoteRow.active_plan_id || undefined,
+      autoSync: typeof remoteRow.auto_sync === 'boolean' ? remoteRow.auto_sync : undefined,
+      allowPrivateNotesSync:
+        typeof remoteRow.allow_private_notes_sync === 'boolean' ? remoteRow.allow_private_notes_sync : undefined,
+      allowJournalSync:
+        typeof remoteRow.allow_journal_sync === 'boolean' ? remoteRow.allow_journal_sync : undefined,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * RF02: Sincronização completa bidirecional com Outbox (retry + backoff exponencial + tombstones + RLS)
+ * cobrindo integralmente as 8 tabelas PostgreSQL:
+ *   1. user_profiles
+ *   2. academic_plans
+ *   3. subjects
+ *   4. books
+ *   5. subject_books
+ *   6. custom_lessons
+ *   7. custom_assignments
+ *   8. user_progress
+ * Utiliza chaves compostas `(user_id, id)` nas tabelas normalizadas para isolamento multiusuário total.
  */
 export async function syncProgress(
   userId: string,
-  privacy?: Pick<UserWebPreferences, 'allowPrivateNotesSync' | 'allowJournalSync'>,
-): Promise<{ pulled: number; pushed: number; pendingRemaining: number }> {
+  privacy?: Partial<
+    Pick<
+      UserWebPreferences,
+      'displayName' | 'activePlanId' | 'autoSync' | 'allowPrivateNotesSync' | 'allowJournalSync' | 'updatedAt'
+    >
+  >,
+  authUser?: AuthenticatedGoogleUser | null,
+): Promise<{ pulled: number; pushed: number; pendingRemaining: number; profilePatch?: SyncProfilePatch | null }> {
   if (!supabase) {
-    throw new Error('Sincronização indisponível nesta compilação. Seus estudos continuam salvos localmente.');
+    throw new Error(
+      supabaseConfigError ||
+        'Sincronização indisponível nesta compilação. Seus estudos continuam salvos localmente.',
+    );
   }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('Dispositivo sem conexão com a internet. Suas alterações seguem protegidas localmente.');
@@ -582,16 +949,75 @@ export async function syncProgress(
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  // 1. Push eligible Outbox mutations across normalized v3 tables + user_progress
-  const outboxItems = (await db.syncOutbox.where('scope').equals(userId).toArray()).filter(item => {
-    if (item.syncedAt) return false;
-    if (item.nextRetryAt && Date.parse(item.nextRetryAt) > nowMs) return false;
-    if (item.isPrivateContent) {
-      if (item.entityType === 'note' && !privacy?.allowPrivateNotesSync) return false;
-      if (item.entityType === 'devotional_journal' && !privacy?.allowJournalSync) return false;
+  // 0. Sync `public.user_profiles` (8ª tabela)
+  let profilePatch: SyncProfilePatch | null = null;
+  if (authUser && authUser.id === userId) {
+    profilePatch = await syncUserProfile(authUser, privacy);
+    pushed++;
+    if (profilePatch) pulled++;
+  }
+
+  // Track parent rows ensured remotely during this sync cycle to prevent FK/RLS violations
+  const ensuredPlanIds = new Set<string>();
+  const ensuredSubjectIds = new Set<string>();
+  const ensuredBookIds = new Set<string>();
+
+  const ensureParentPlanExists = async (planId: string): Promise<void> => {
+    if (!planId || ensuredPlanIds.has(planId)) return;
+    let plan = await db.academicPlans.get(planId);
+    if (!plan && planId === OFFICIAL_PLAN_2027_ID) {
+      plan = createOfficial2027Plan(userId);
     }
-    return true;
-  });
+    if (!plan) return;
+    const { error } = await supabase
+      .from('academic_plans')
+      .upsert(buildPlanUpsertRow(plan, userId), { onConflict: 'user_id,id' });
+    if (error) throw error;
+    ensuredPlanIds.add(planId);
+  };
+
+  const ensureParentSubjectExists = async (subjectId: string, fallbackPlanId?: string): Promise<void> => {
+    if (!subjectId || ensuredSubjectIds.has(subjectId)) return;
+    const subject = await db.subjects.get(subjectId);
+    if (!subject) {
+      if (fallbackPlanId) await ensureParentPlanExists(fallbackPlanId);
+      return;
+    }
+    await ensureParentPlanExists(subject.academicPlanId);
+    const { error } = await supabase
+      .from('subjects')
+      .upsert(buildSubjectUpsertRow(subject, userId), { onConflict: 'user_id,id' });
+    if (error) throw error;
+    ensuredSubjectIds.add(subjectId);
+  };
+
+  const ensureParentBookExists = async (bookId: string): Promise<void> => {
+    if (!bookId || bookId.startsWith('book-') || ensuredBookIds.has(bookId)) return;
+    const book = await db.customBooks.get(bookId);
+    if (!book) return;
+    const { error } = await supabase
+      .from('books')
+      .upsert(buildBookUpsertRow(book, userId), { onConflict: 'user_id,id' });
+    if (error) throw error;
+    ensuredBookIds.add(bookId);
+  };
+
+  // 1. Push eligible Outbox mutations in topological FK dependency order
+  const outboxItems = (await db.syncOutbox.where('scope').equals(userId).toArray())
+    .filter((item) => {
+      if (item.syncedAt) return false;
+      if (item.nextRetryAt && Date.parse(item.nextRetryAt) > nowMs) return false;
+      if (item.isPrivateContent) {
+        if (item.entityType === 'note' && !privacy?.allowPrivateNotesSync) return false;
+        if (item.entityType === 'devotional_journal' && !privacy?.allowJournalSync) return false;
+      }
+      return true;
+    })
+    .sort(
+      (a, b) =>
+        outboxDependencyRank(a.entityType) - outboxDependencyRank(b.entityType) ||
+        a.updatedAt.localeCompare(b.updatedAt),
+    );
 
   for (const item of outboxItems) {
     try {
@@ -601,105 +1027,43 @@ export async function syncProgress(
           await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
           continue;
         }
-        const { error } = await supabase.from('academic_plans').upsert(
-          {
-            id: p.id,
-            user_id: userId,
-            year: p.year,
-            title: p.title,
-            description: p.description ?? '',
-            start_date: p.startDate,
-            end_date: p.endDate,
-            weekly_hours_goal: p.weeklyHoursGoal,
-            weekly_lessons_goal: p.weeklyLessonsGoal,
-            origin: p.origin,
-            source_plan_id: p.sourcePlanId ?? null,
-            status: p.status,
-            include_official_devotionals: p.includeOfficialDevotionals,
-            version: Math.max(item.version, p.version ?? 1),
-            deleted_at: item.deletedAt ?? p.deletedAt ?? null,
-            updated_at: p.updatedAt || item.updatedAt,
-          },
-          { onConflict: 'user_id,id' },
-        );
+        const { error } = await supabase
+          .from('academic_plans')
+          .upsert(buildPlanUpsertRow(p, userId, item.version, item.deletedAt), { onConflict: 'user_id,id' });
         if (error) throw error;
+        ensuredPlanIds.add(p.id);
       } else if (item.entityType === 'subject') {
         const s = await hydrateSubjectForPush(item.entityId, item.payload);
         if (!s) {
           await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
           continue;
         }
-        const { error } = await supabase.from('subjects').upsert(
-          {
-            id: s.id,
-            user_id: userId,
-            academic_plan_id: s.academicPlanId,
-            name: s.name,
-            description: s.description ?? '',
-            knowledge_area: s.knowledgeArea ?? '',
-            planned_hours: s.plannedHours ?? null,
-            learning_objectives: s.learningObjectives ?? '',
-            color: s.color,
-            icon_key: s.iconKey,
-            sort_order: s.sortOrder,
-            origin: s.origin,
-            official_discipline_key: s.officialDisciplineKey ?? null,
-            status: s.status,
-            version: Math.max(item.version, s.version ?? 1),
-            deleted_at: item.deletedAt ?? s.deletedAt ?? null,
-            updated_at: s.updatedAt || item.updatedAt,
-          },
-          { onConflict: 'user_id,id' },
-        );
+        await ensureParentPlanExists(s.academicPlanId);
+        const { error } = await supabase
+          .from('subjects')
+          .upsert(buildSubjectUpsertRow(s, userId, item.version, item.deletedAt), { onConflict: 'user_id,id' });
         if (error) throw error;
+        ensuredSubjectIds.add(s.id);
       } else if (item.entityType === 'book') {
         const b = await hydrateBookForPush(item.entityId, item.payload);
         if (!b) {
           await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
           continue;
         }
-        const { error } = await supabase.from('books').upsert(
-          {
-            id: b.id,
-            user_id: userId,
-            title: b.title,
-            author: b.author,
-            publisher: b.publisher ?? '',
-            edition: b.edition ?? '',
-            publication_year: b.publicationYear ?? null,
-            isbn: b.isbn ?? '',
-            total_pages: b.totalPages ?? null,
-            language: b.language || 'Português',
-            category: b.category ?? '',
-            book_format: sanitizeBookFormat(b.format),
-            description: b.description ?? '',
-            cover_url: b.coverUrl ?? '',
-            reference_url: b.referenceUrl ?? '',
-            notes: b.notes ?? '',
-            chapters: Array.isArray(b.chapters) ? b.chapters : [],
-            reading_status: b.readingStatus ?? 'Não iniciado',
-            pages_read: b.pagesRead ?? null,
-            chapters_completed: b.chaptersCompleted ?? 0,
-            started_at: b.startedAt ?? null,
-            completed_at: b.completedAt ?? null,
-            reading_history: Array.isArray(b.readingHistory) ? b.readingHistory : [],
-            favorite: Boolean(b.favorite),
-            archived: Boolean(b.archived),
-            origin: b.origin,
-            official_book_id: b.officialBookId ?? null,
-            version: Math.max(item.version, b.version ?? 1),
-            deleted_at: item.deletedAt ?? b.deletedAt ?? null,
-            updated_at: b.updatedAt || item.updatedAt,
-          },
-          { onConflict: 'user_id,id' },
-        );
+        const { error } = await supabase
+          .from('books')
+          .upsert(buildBookUpsertRow(b, userId, item.version, item.deletedAt), { onConflict: 'user_id,id' });
         if (error) throw error;
+        ensuredBookIds.add(b.id);
       } else if (item.entityType === 'subject_book') {
         const sb = await hydrateSubjectBookForPush(item.entityId, item.payload);
         if (!sb) {
           await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
           continue;
         }
+        await ensureParentPlanExists(sb.academicPlanId);
+        await ensureParentSubjectExists(sb.subjectId, sb.academicPlanId);
+        await ensureParentBookExists(sb.bookId);
         const { error } = await supabase.from('subject_books').upsert(
           {
             id: sb.id,
@@ -707,16 +1071,16 @@ export async function syncProgress(
             academic_plan_id: sb.academicPlanId,
             subject_id: sb.subjectId,
             book_id: sb.bookId,
-            reading_order: sb.readingOrder,
-            priority: sb.priority,
-            reading_type: sb.readingType,
+            reading_order: Math.max(1, Math.round(Number(sb.readingOrder ?? 1) || 1)),
+            priority: sanitizeSubjectBookPriority(sb.priority),
+            reading_type: sanitizeSubjectBookReadingType(sb.readingType),
             prescribed_chapters: sb.prescribedChapters ?? '',
             prescribed_pages: sb.prescribedPages ?? '',
-            due_date: sb.dueDate || null,
+            due_date: sanitizeIsoDateOrNull(sb.dueDate),
             academic_notes: sb.academicNotes ?? '',
             reading_goal: sb.readingGoal ?? '',
             prescribed_completed: Boolean(sb.prescribedCompleted),
-            prescribed_progress_percent: sb.prescribedProgressPercent ?? 0,
+            prescribed_progress_percent: sanitizePercent(sb.prescribedProgressPercent),
             version: Math.max(item.version, sb.version ?? 1),
             deleted_at: item.deletedAt ?? sb.deletedAt ?? null,
             updated_at: sb.updatedAt || item.updatedAt,
@@ -730,6 +1094,8 @@ export async function syncProgress(
           await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
           continue;
         }
+        await ensureParentPlanExists(l.academicPlanId);
+        await ensureParentSubjectExists(l.subjectId, l.academicPlanId);
         const { error } = await supabase.from('custom_lessons').upsert(
           {
             id: l.id,
@@ -737,11 +1103,11 @@ export async function syncProgress(
             academic_plan_id: l.academicPlanId,
             subject_id: l.subjectId,
             discipline_name: l.disciplineName ?? '',
-            title: l.title,
-            lesson_date: l.date || null,
+            title: l.title?.trim() || 'Aula sem título',
+            lesson_date: sanitizeIsoDateOrNull(l.date),
             time_slot: l.timeSlot ?? '19:30–21:00',
-            duration_minutes: l.durationMinutes ?? 90,
-            lesson_type: l.lessonType ?? 'Aula',
+            duration_minutes: sanitizeDurationMinutes(l.durationMinutes),
+            lesson_type: sanitizeLessonType(l.lessonType),
             description: l.description ?? '',
             objectives: l.objectives ?? '',
             scripture_ref: l.scriptureRef ?? '',
@@ -751,7 +1117,7 @@ export async function syncProgress(
             exercises: l.exercises ?? '',
             guiding_question: l.guidingQuestion ?? '',
             archived: Boolean(l.archived),
-            origin: l.origin ?? 'custom',
+            origin: l.origin === 'official_copy' ? 'official_copy' : 'custom',
             version: Math.max(item.version, l.version ?? 1),
             deleted_at: item.deletedAt ?? l.deletedAt ?? null,
             updated_at: l.updatedAt || item.updatedAt,
@@ -765,6 +1131,8 @@ export async function syncProgress(
           await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
           continue;
         }
+        await ensureParentPlanExists(a.academicPlanId);
+        await ensureParentSubjectExists(a.subjectId, a.academicPlanId);
         const { error } = await supabase.from('custom_assignments').upsert(
           {
             id: a.id,
@@ -772,8 +1140,8 @@ export async function syncProgress(
             academic_plan_id: a.academicPlanId,
             subject_id: a.subjectId,
             discipline_name: a.disciplineName ?? '',
-            title: a.title,
-            due_date: a.date || null,
+            title: a.title?.trim() || 'Avaliação sem título',
+            due_date: sanitizeIsoDateOrNull(a.date),
             weight: a.weight ?? '',
             description: a.description ?? '',
             archived: Boolean(a.archived),
@@ -795,6 +1163,11 @@ export async function syncProgress(
                 : item.entityType === 'book_progress'
                   ? 'book'
                   : item.entityType;
+
+        if (!ALLOWED_PROGRESS_ENTITY_TYPES.has(mappedEntityType)) {
+          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          continue;
+        }
 
         let resolvedPayload = item.payload;
         if (item.entityType === 'study_session') {
@@ -820,8 +1193,8 @@ export async function syncProgress(
             entity_type: mappedEntityType,
             entity_id: item.entityId,
             academic_plan_id: item.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
-            payload: resolvedPayload,
-            version: item.version,
+            payload: resolvedPayload ?? {},
+            version: Math.max(1, item.version ?? 1),
             deleted_at: item.deletedAt,
             updated_at: item.updatedAt,
           },
@@ -863,12 +1236,11 @@ export async function syncProgress(
       remote.entity_type === 'book'
     ) {
       const entityType = remote.entity_type as EntityType;
-      const rawEntityId =
-        remote.entity_id.startsWith(`${planId}:`)
-          ? remote.entity_id.slice(planId.length + 1)
-          : remote.entity_id;
+      const rawEntityId = remote.entity_id.startsWith(`${planId}:`)
+        ? remote.entity_id.slice(planId.length + 1)
+        : remote.entity_id;
       const key = recordKey(entityType, rawEntityId, userId, planId);
-      const localRow = local.find(r => r.key === key);
+      const localRow = local.find((r) => r.key === key);
       const merged = resolveSyncConflict(
         localRow
           ? {
@@ -1006,7 +1378,7 @@ export async function syncProgress(
     }
   }
 
-  // 3. Pull normalized v3 tables with deterministic conflict resolution (version first, then UTC updatedAt)
+  // 3. Pull normalized v4 tables with deterministic conflict resolution (version first, then UTC updatedAt)
   const [plansRes, subjRes, booksRes, sbRes, lessonsRes, assignRes] = await Promise.all([
     supabase.from('academic_plans').select('*').eq('user_id', userId),
     supabase.from('subjects').select('*').eq('user_id', userId),
@@ -1016,14 +1388,21 @@ export async function syncProgress(
     supabase.from('custom_assignments').select('*').eq('user_id', userId),
   ]);
 
-  if (!plansRes.error && plansRes.data) {
+  const tableErrors = [plansRes.error, subjRes.error, booksRes.error, sbRes.error, lessonsRes.error, assignRes.error].filter(
+    Boolean,
+  );
+  if (tableErrors.length > 0) {
+    throw tableErrors[0];
+  }
+
+  if (plansRes.data) {
     for (const r of plansRes.data) {
       const existing = await db.academicPlans.get(r.id);
       const localVersioned = existing && existing.scope === userId ? existing : undefined;
       const remoteCandidate: AcademicPlanRecord = {
         id: r.id,
         scope: userId,
-        year: r.year,
+        year: sanitizePlanYear(r.year),
         title: r.title,
         description: r.description ?? '',
         startDate: r.start_date,
@@ -1046,7 +1425,7 @@ export async function syncProgress(
     }
   }
 
-  if (!subjRes.error && subjRes.data) {
+  if (subjRes.data) {
     for (const r of subjRes.data) {
       const existing = await db.subjects.get(r.id);
       const localVersioned = existing && existing.scope === userId ? existing : undefined;
@@ -1077,10 +1456,11 @@ export async function syncProgress(
     }
   }
 
-  if (!booksRes.error && booksRes.data) {
+  if (booksRes.data) {
     for (const r of booksRes.data) {
       const existing = await db.customBooks.get(r.id);
       const localVersioned = existing && existing.scope === userId ? existing : undefined;
+      const sanitizedFormat = sanitizeBookFormat(r.book_format);
       const remoteCandidate: BookRecord = {
         id: r.id,
         scope: userId,
@@ -1093,13 +1473,17 @@ export async function syncProgress(
         totalPages: r.total_pages ?? null,
         language: r.language ?? 'Português',
         category: r.category ?? '',
-        format: sanitizeBookFormat(r.book_format),
+        format: sanitizedFormat,
+        formats: mapRemoteBookFormatToLibraryFormats(sanitizedFormat, localVersioned?.formats),
+        kindleStatus: localVersioned?.kindleStatus ?? '',
+        physicalNote: localVersioned?.physicalNote ?? '',
+        technicalMetadata: localVersioned?.technicalMetadata ?? {},
         description: r.description ?? '',
         coverUrl: r.cover_url ?? '',
         referenceUrl: r.reference_url ?? '',
         notes: r.notes ?? '',
         chapters: Array.isArray(r.chapters) ? r.chapters : [],
-        readingStatus: r.reading_status ?? 'Não iniciado',
+        readingStatus: sanitizeReadingStatus(r.reading_status),
         pagesRead: r.pages_read ?? null,
         chaptersCompleted: Number(r.chapters_completed ?? 0),
         startedAt: r.started_at ?? null,
@@ -1121,7 +1505,7 @@ export async function syncProgress(
     }
   }
 
-  if (!sbRes.error && sbRes.data) {
+  if (sbRes.data) {
     for (const r of sbRes.data) {
       const existing = await db.subjectBooks.get(r.id);
       const localVersioned = existing && existing.scope === userId ? existing : undefined;
@@ -1132,15 +1516,15 @@ export async function syncProgress(
         subjectId: r.subject_id,
         bookId: r.book_id,
         readingOrder: Number(r.reading_order ?? 1),
-        priority: r.priority ?? 'media',
-        readingType: r.reading_type ?? 'obrigatoria',
+        priority: sanitizeSubjectBookPriority(r.priority),
+        readingType: sanitizeSubjectBookReadingType(r.reading_type),
         prescribedChapters: r.prescribed_chapters ?? '',
         prescribedPages: r.prescribed_pages ?? '',
         dueDate: r.due_date ?? '',
         academicNotes: r.academic_notes ?? '',
         readingGoal: r.reading_goal ?? '',
         prescribedCompleted: Boolean(r.prescribed_completed),
-        prescribedProgressPercent: Number(r.prescribed_progress_percent ?? 0),
+        prescribedProgressPercent: sanitizePercent(r.prescribed_progress_percent),
         createdAt: r.created_at ?? nowIso,
         updatedAt: r.updated_at ?? nowIso,
         version: Number(r.version ?? 1),
@@ -1153,7 +1537,7 @@ export async function syncProgress(
     }
   }
 
-  if (!lessonsRes.error && lessonsRes.data) {
+  if (lessonsRes.data) {
     for (const r of lessonsRes.data) {
       const existing = await db.customLessons.get(r.id);
       const localVersioned = existing && existing.scope === userId ? existing : undefined;
@@ -1166,8 +1550,8 @@ export async function syncProgress(
         title: r.title,
         date: r.lesson_date ?? '',
         timeSlot: r.time_slot ?? '19:30–21:00',
-        durationMinutes: Number(r.duration_minutes ?? 90),
-        lessonType: r.lesson_type ?? 'Aula',
+        durationMinutes: sanitizeDurationMinutes(r.duration_minutes),
+        lessonType: sanitizeLessonType(r.lesson_type),
         description: r.description ?? '',
         objectives: r.objectives ?? '',
         scriptureRef: r.scripture_ref ?? '',
@@ -1177,7 +1561,7 @@ export async function syncProgress(
         exercises: r.exercises ?? '',
         guidingQuestion: r.guiding_question ?? '',
         archived: Boolean(r.archived),
-        origin: r.origin ?? 'custom',
+        origin: r.origin === 'official_copy' ? 'official_copy' : 'custom',
         createdAt: r.created_at ?? nowIso,
         updatedAt: r.updated_at ?? nowIso,
         version: Number(r.version ?? 1),
@@ -1190,7 +1574,7 @@ export async function syncProgress(
     }
   }
 
-  if (!assignRes.error && assignRes.data) {
+  if (assignRes.data) {
     for (const r of assignRes.data) {
       const existing = await db.customAssignments.get(r.id);
       const localVersioned = existing && existing.scope === userId ? existing : undefined;
@@ -1217,6 +1601,6 @@ export async function syncProgress(
     }
   }
 
-  const remaining = (await db.syncOutbox.where('scope').equals(userId).toArray()).filter(i => !i.syncedAt).length;
-  return { pulled, pushed, pendingRemaining: remaining };
+  const remaining = (await db.syncOutbox.where('scope').equals(userId).toArray()).filter((i) => !i.syncedAt).length;
+  return { pulled, pushed, pendingRemaining: remaining, profilePatch };
 }

@@ -899,8 +899,8 @@ export function SyncSettingsPage({
             </label>
             <TheologyDivider />
             <div className="ds-grid-2">
-              <div><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Fonte oficial 2027</span><strong className="t-body-sm" style={{ display: 'block' }}>{sourceInfo.file}</strong></div>
-              <div><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Integridade oficial</span><strong className="t-body-sm tabular-nums" style={{ display: 'block' }}>{lessonCount} aulas · {devotionals.length} devocionais · {books.length} livros · {indexes.length} índices</strong></div>
+              <div style={{ minWidth: 0 }}><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Fonte oficial 2027</span><strong className="t-body-sm" style={{ display: 'block', overflowWrap: 'anywhere' }}>{sourceInfo.file}</strong></div>
+              <div style={{ minWidth: 0 }}><span className="t-label-md" style={{ color: 'var(--ds-text-muted)' }}>Integridade oficial</span><strong className="t-body-sm tabular-nums" style={{ display: 'block' }}>{lessonCount} aulas · {devotionals.length} devocionais · {books.length} livros · {indexes.length} índices</strong></div>
             </div>
             <div className="th-row-wrap" style={{ marginTop: 8 }}>
               <a href="/politica-de-privacidade.html" target="_blank" rel="noreferrer" className="t-body-sm" style={{ color: 'var(--ds-ocean)' }}>

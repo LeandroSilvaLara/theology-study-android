@@ -14,22 +14,56 @@ android {
         minSdk = 24
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val supabaseUrl = (project.findProperty("SUPABASE_URL") as? String
+        fun isPlaceholder(raw: String): Boolean {
+            val lower = raw.trim().lowercase()
+            return lower.contains("seu-projeto") ||
+                lower.contains("sua-chave") ||
+                lower.contains("cole_seu") ||
+                lower.contains("your-project") ||
+                lower.contains("your-anon-key") ||
+                lower.contains("placeholder")
+        }
+
+        fun isForbiddenSupabaseSecret(raw: String): Boolean {
+            val trimmed = raw.trim()
+            val lower = trimmed.lowercase()
+            if (lower.startsWith("sb_secret_") || lower.contains("sb_secret_") || lower.contains("service_role")) {
+                return true
+            }
+            val parts = trimmed.split(".")
+            if (parts.size == 3 && parts[0].startsWith("eyJ")) {
+                val decoded = runCatching {
+                    String(java.util.Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
+                }.getOrNull().orEmpty()
+                if (decoded.contains("\"role\":\"service_role\"", ignoreCase = true) ||
+                    decoded.contains("\"role\": \"service_role\"", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        val rawSupabaseUrl = (project.findProperty("SUPABASE_URL") as? String
             ?: System.getenv("SUPABASE_URL")
             ?: System.getenv("VITE_SUPABASE_URL")
             ?: "").trim().trimEnd('/')
-        val supabaseAnonKey = (project.findProperty("SUPABASE_ANON_KEY") as? String
+        val rawSupabaseAnonKey = (project.findProperty("SUPABASE_ANON_KEY") as? String
             ?: System.getenv("SUPABASE_ANON_KEY")
             ?: System.getenv("VITE_SUPABASE_ANON_KEY")
             ?: "").trim()
-        val googleWebClientId = (project.findProperty("GOOGLE_WEB_CLIENT_ID") as? String
+        val rawGoogleWebClientId = (project.findProperty("GOOGLE_WEB_CLIENT_ID") as? String
             ?: System.getenv("GOOGLE_WEB_CLIENT_ID")
             ?: System.getenv("VITE_GOOGLE_WEB_CLIENT_ID")
             ?: "").trim()
 
-        require(!supabaseAnonKey.contains("service_role", ignoreCase = true)) {
-            "Chave administrativa service_role não pode ser embutida no APK Android."
+        require(!isForbiddenSupabaseSecret(rawSupabaseAnonKey)) {
+            "Chave privada do Supabase (sb_secret_ ou service_role) não pode ser embutida no APK Android."
         }
+
+        val supabaseUrl = if (isPlaceholder(rawSupabaseUrl)) "" else rawSupabaseUrl
+        val supabaseAnonKey = if (isPlaceholder(rawSupabaseAnonKey)) "" else rawSupabaseAnonKey
+        val googleWebClientId = if (isPlaceholder(rawGoogleWebClientId)) "" else rawGoogleWebClientId
 
         fun escapeBuildConfig(raw: String): String =
             raw.replace("\\", "\\\\").replace("\"", "\\\"")
