@@ -15,6 +15,7 @@ import {
   CloudOff,
   Copy,
   Edit3,
+  ExternalLink,
   Link2,
   Loader2,
   LogOut,
@@ -49,7 +50,13 @@ import type {
   SubjectRecord,
   UserWebPreferences,
 } from '../lib/db';
-import type { AuthenticatedGoogleUser, CloudSyncVisualState, GuestMigrationSummary } from '../lib/supabase';
+import {
+  buildExternalGoogleAuthUrl,
+  isEmbeddedInIframe,
+  type AuthenticatedGoogleUser,
+  type CloudSyncVisualState,
+  type GuestMigrationSummary,
+} from '../lib/supabase';
 import {
   detectDuplicateBooks,
   validateBookFormInput,
@@ -137,6 +144,106 @@ export function TheologyGoogleSignInButton({
       )}
       <span>{loading ? 'Conectando ao Google…' : label}</span>
     </button>
+  );
+}
+
+function GoogleLogoSvg() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.1A12 12 0 0 0 12 24z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.28 14.29A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.29v-3.1H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.39l4-3.1z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.43-3.43C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.1C6.23 6.87 8.88 4.76 12 4.76z"
+      />
+    </svg>
+  );
+}
+
+/**
+ * Quando o app roda dentro de um iframe (como o preview do Google AI Studio),
+ * `accounts.google.com` bloqueia a navegação via `X-Frame-Options: DENY`.
+ * Este bloco abre a própria URL da aplicação em aba externa (`?auth_action=google_signin`)
+ * para que o PKCE (`code_verifier` + `?code=`) comece e termine no mesmo contexto top-level.
+ */
+function TheologyExternalBrowserAuthNotice({
+  switchAccount = false,
+  fullWidth = false,
+}: {
+  switchAccount?: boolean;
+  fullWidth?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const externalUrl = useMemo(
+    () => buildExternalGoogleAuthUrl({ switchAccount }),
+    [switchAccount],
+  );
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(externalUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2400);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid="iframe-oauth-notice"
+      className="th-stack-sm"
+      style={{
+        padding: '12px 14px',
+        borderRadius: 12,
+        background: 'var(--ds-academic-subtle)',
+        border: '1px solid var(--ds-border)',
+      }}
+    >
+      <p className="t-body-sm" style={{ color: 'var(--ds-text-primary)' }}>
+        <strong>Abertura em navegador externo necessária:</strong> o Google bloqueia login dentro de painéis incorporados.
+        Abra em uma nova aba para autenticar com segurança preservando o código PKCE.
+      </p>
+      <div className="th-row-wrap" style={{ gap: 8 }}>
+        <a
+          href={externalUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="external-google-signin-link"
+          className="th-btn th-btn-outlined"
+          style={{
+            width: fullWidth ? '100%' : undefined,
+            justifyContent: 'center',
+            gap: 10,
+            background: 'var(--ds-surface)',
+            borderColor: 'var(--ds-border)',
+            fontWeight: 600,
+            textDecoration: 'none',
+          }}
+        >
+          <GoogleLogoSvg />
+          <span>{switchAccount ? 'Abrir em nova aba para trocar conta' : 'Abrir em nova aba para entrar com Google'}</span>
+          <ExternalLink size={14} aria-hidden="true" />
+        </a>
+        <TheologyOutlinedButton
+          size="sm"
+          icon={copied ? <Check size={14} /> : <Copy size={14} />}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? 'Link copiado' : 'Copiar link de login'}
+        </TheologyOutlinedButton>
+      </div>
+    </div>
   );
 }
 
@@ -243,20 +350,28 @@ export function TheologyAccountCard({
           </div>
         )}
 
+        {cloudConfigured && isEmbeddedInIframe() && (
+          <TheologyExternalBrowserAuthNotice switchAccount={Boolean(user)} />
+        )}
+
         <div className="th-row-wrap" style={{ gap: 8 }}>
           {!user ? (
-            <TheologyGoogleSignInButton
-              label="Entrar com Google"
-              loading={authLoading}
-              onClick={onSignInGoogle}
-            />
+            !isEmbeddedInIframe() && (
+              <TheologyGoogleSignInButton
+                label="Entrar com Google"
+                loading={authLoading}
+                onClick={onSignInGoogle}
+              />
+            )
           ) : (
             <>
-              <TheologyGoogleSignInButton
-                label="Trocar conta Google"
-                loading={authLoading}
-                onClick={onSwitchAccount}
-              />
+              {!isEmbeddedInIframe() && (
+                <TheologyGoogleSignInButton
+                  label="Trocar conta Google"
+                  loading={authLoading}
+                  onClick={onSwitchAccount}
+                />
+              )}
               <TheologyOutlinedButton size="sm" icon={<LogOut size={14} />} onClick={onSignOut}>
                 Sair da conta
               </TheologyOutlinedButton>
@@ -391,12 +506,16 @@ export function TheologyAuthWelcomeModal({
         )}
 
         <div className="th-stack-sm">
-          <TheologyGoogleSignInButton
-            label="Entrar com Google"
-            loading={authLoading}
-            fullWidth
-            onClick={onSignInGoogle}
-          />
+          {cloudConfigured && isEmbeddedInIframe() ? (
+            <TheologyExternalBrowserAuthNotice fullWidth />
+          ) : (
+            <TheologyGoogleSignInButton
+              label="Entrar com Google"
+              loading={authLoading}
+              fullWidth
+              onClick={onSignInGoogle}
+            />
+          )}
           <TheologyOutlinedButton
             fullWidth
             data-testid="continue-offline-btn"
@@ -663,12 +782,17 @@ export function TheologySyncDialog({
                 ? 'Conecte sua conta Google para sincronizar planos acadêmicos, disciplinas, biblioteca pessoal, aulas, progresso e metas entre dispositivos.'
                 : 'O servidor Supabase ainda não foi configurado neste ambiente. Seus dados continuam salvos com segurança no IndexedDB local.'}
             </p>
+            {cloudConfigured && isEmbeddedInIframe() ? (
+              <TheologyExternalBrowserAuthNotice />
+            ) : null}
             <div className="th-row-wrap" style={{ gap: 8 }}>
-              <TheologyGoogleSignInButton
-                label="Conectar conta Google"
-                loading={authLoading}
-                onClick={onSignInGoogle}
-              />
+              {!(cloudConfigured && isEmbeddedInIframe()) && (
+                <TheologyGoogleSignInButton
+                  label="Conectar conta Google"
+                  loading={authLoading}
+                  onClick={onSignInGoogle}
+                />
+              )}
               <TheologyOutlinedButton size="sm" onClick={onClose}>
                 Continuar offline
               </TheologyOutlinedButton>

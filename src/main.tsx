@@ -6,10 +6,18 @@ import './styles.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   try {
-    registerSW({
+    const updateSW = registerSW({
       immediate: true,
+      onRegisteredSW(_swUrl, registration) {
+        if (registration) {
+          void registration.update().catch(() => {});
+        }
+      },
       onNeedRefresh() {
-        // Auto-update activates the new static asset cache safely without touching IndexedDB
+        // Avoid reloading mid-OAuth callback; otherwise activate the new static bundle safely without touching IndexedDB
+        if (!window.location.search.includes('code=')) {
+          void updateSW(true);
+        }
       },
       onOfflineReady() {
         // App shell ready for offline study

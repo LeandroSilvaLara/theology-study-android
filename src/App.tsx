@@ -114,14 +114,19 @@ import {
 } from './lib/studyEngines';
 import {
   cloudConfigured,
+  consumeExternalAuthIntent,
   consumeOAuthRedirectError,
+  hasOAuthCallbackCode,
   inspectGuestMigrationNeed,
+  isEmbeddedInIframe,
   mapSupabaseUser,
   migrateGuestDataToAccount,
   signInWithGoogle,
   signOutAccount,
+  stripOAuthCallbackParams,
   supabase,
   syncProgress,
+  translateOAuthCallbackError,
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
   type GuestMigrationSummary,
@@ -522,7 +527,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Real Supabase Google OAuth session listener + OAuth error handling + guest data migration check (RF01)
+  // Real Supabase Google OAuth session listener + PKCE callback verification + external-tab handoff (RF01)
   useEffect(() => {
     const redirectErr = consumeOAuthRedirectError();
     if (redirectErr) {
@@ -533,7 +538,10 @@ export default function App() {
     }
 
     if (!supabase) return;
+    const client = supabase;
     let alive = true;
+    const hadOAuthCode = hasOAuthCallbackCode();
+
     const handleSessionUser = async (rawUser: Parameters<typeof mapSupabaseUser>[0]) => {
       const mapped = mapSupabaseUser(rawUser);
       if (!alive) return;
@@ -553,8 +561,69 @@ export default function App() {
       }
     };
 
-    void supabase.auth.getSession().then(({ data }) => void handleSessionUser(data.session?.user));
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const bootstrapAuth = async () => {
+      try {
+        let { data, error } = await client.auth.getSession();
+
+        // If an OAuth ?code= parameter is still present and no session was established automatically,
+        // attempt explicit PKCE code exchange and report a clear pt-BR diagnostic if it fails.
+        if (!data.session && typeof window !== 'undefined') {
+          const remainingCode = new URLSearchParams(window.location.search).get('code');
+          if (remainingCode) {
+            const exchanged = await client.auth.exchangeCodeForSession(remainingCode);
+            data = { session: exchanged.data.session };
+            error = exchanged.error;
+            stripOAuthCallbackParams();
+          }
+        }
+
+        if (!alive) return;
+
+        if (error || (hadOAuthCode && !data.session)) {
+          const friendly = translateOAuthCallbackError(error?.message);
+          stripOAuthCallbackParams();
+          setOauthErrorNotice(friendly);
+          setSyncStatusOverride('error');
+          setSyncMessage(friendly);
+          setToast(friendly);
+          await handleSessionUser(null);
+          return;
+        }
+
+        await handleSessionUser(data.session?.user);
+
+        // If opened in a top-level browser tab via ?auth_action=google_signin|google_switch,
+        // launch PKCE right here so code_verifier lives in unpartitioned top-level storage.
+        if (!isEmbeddedInIframe()) {
+          const externalIntent = consumeExternalAuthIntent();
+          if (externalIntent && (!data.session || externalIntent === 'switch')) {
+            setAuthLoading(true);
+            try {
+              await signInWithGoogle({ switchAccount: externalIntent === 'switch' });
+            } catch (err) {
+              const message = err instanceof Error ? err.message : 'Não foi possível iniciar o login com Google.';
+              if (alive) {
+                setOauthErrorNotice(message);
+                setSyncStatusOverride('error');
+                setSyncMessage(message);
+                setAuthLoading(false);
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (!alive) return;
+        const friendly = translateOAuthCallbackError(err instanceof Error ? err.message : undefined);
+        stripOAuthCallbackParams();
+        setOauthErrorNotice(friendly);
+        setSyncStatusOverride('error');
+        setSyncMessage(friendly);
+      }
+    };
+
+    void bootstrapAuth();
+
+    const { data: listener } = client.auth.onAuthStateChange((_event, session) => {
       void handleSessionUser(session?.user);
     });
     return () => {

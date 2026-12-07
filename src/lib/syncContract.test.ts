@@ -134,7 +134,7 @@ test('Web and Android sync contracts target identical composite PK on_conflict=u
 
   // Verify safe PWA cache versioning without deleting IndexedDB
   const viteConfig = fs.readFileSync(path.resolve('vite.config.ts'), 'utf8');
-  assert.ok(viteConfig.includes("cacheId: 'plano-teologico-v4-2-live'"), 'vite.config.ts must version Workbox cacheId');
+  assert.ok(viteConfig.includes("cacheId: 'plano-teologico-v4-3-homolog'"), 'vite.config.ts must version Workbox cacheId');
   assert.ok(viteConfig.includes('cleanupOutdatedCaches: true'), 'vite.config.ts must clean up outdated static caches');
   assert.ok(viteConfig.includes('navigateFallbackDenylist'), 'vite.config.ts must exclude auth/api routes from SW fallback');
 });
@@ -193,4 +193,168 @@ test('validateSupabasePublicConfig accepts sb_publishable_ and anon JWT while bl
   // 6. Reject Google placeholder Client ID and accept real Google Web Client ID format
   assert.equal(isValidGoogleWebClientId('COLE_SEU_CLIENT_ID_AQUI'), false);
   assert.equal(isValidGoogleWebClientId('1234567890-abcdef.apps.googleusercontent.com'), true);
+});
+
+test('External-browser PKCE handoff builds clean top-level URLs and translates OAuth callback errors', async () => {
+  const {
+    buildExternalGoogleAuthUrl,
+    consumeExternalAuthIntent,
+    hasOAuthCallbackCode,
+    translateOAuthCallbackError,
+  } = await import('./supabase');
+
+  const devUrl = buildExternalGoogleAuthUrl({
+    currentHref: 'https://ais-dev-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/?code=stale&error=access_denied#frag',
+  });
+  assert.equal(
+    devUrl,
+    'https://ais-dev-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/?auth_action=google_signin',
+  );
+  assert.equal(consumeExternalAuthIntent(devUrl), 'signin');
+
+  const switchUrl = buildExternalGoogleAuthUrl({
+    switchAccount: true,
+    currentHref: 'https://ais-pre-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/',
+  });
+  assert.equal(
+    switchUrl,
+    'https://ais-pre-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/?auth_action=google_switch',
+  );
+  assert.equal(consumeExternalAuthIntent(switchUrl), 'switch');
+  assert.equal(consumeExternalAuthIntent('http://localhost:3000/'), null);
+
+  assert.equal(hasOAuthCallbackCode('?code=abc-123'), true);
+  assert.equal(hasOAuthCallbackCode('?auth_action=google_signin'), false);
+  assert.ok(translateOAuthCallbackError('PKCE code verifier not found in storage').includes('PKCE'));
+  assert.ok(translateOAuthCallbackError('flow_state_not_found').includes('PKCE'));
+  assert.ok(translateOAuthCallbackError('invalid_grant: expired').includes('expirou'));
+  assert.ok(translateOAuthCallbackError('access_denied').includes('cancelado'));
+});
+
+test('Upsert row builders bind authenticated user_id and isolate distinct accounts across plans, subjects, and books', async () => {
+  const { buildPlanUpsertRow, buildSubjectUpsertRow, buildBookUpsertRow, outboxDependencyRank } = await import('./supabase');
+
+  const userA = '11111111-1111-4111-8111-111111111111';
+  const userB = '22222222-2222-4222-8222-222222222222';
+
+  const planA = buildPlanUpsertRow(
+    {
+      id: 'plan-2028',
+      scope: userA,
+      year: 2028,
+      title: 'Mestrado Teologia 2028',
+      description: 'Plano anual personalizado',
+      startDate: '2028-01-10',
+      endDate: '2028-12-15',
+      weeklyHoursGoal: 10,
+      weeklyLessonsGoal: 5,
+      origin: 'empty',
+      sourcePlanId: null,
+      status: 'active',
+      includeOfficialDevotionals: true,
+      createdAt: '2026-12-07T12:00:00.000Z',
+      updatedAt: '2026-12-07T12:00:00.000Z',
+      version: 1,
+      deletedAt: null,
+    },
+    userA,
+  );
+  const planB = buildPlanUpsertRow(
+    {
+      id: 'plan-2028',
+      scope: userB,
+      year: 2028,
+      title: 'Outro Plano 2028',
+      description: '',
+      startDate: '2028-02-01',
+      endDate: '2028-11-30',
+      weeklyHoursGoal: 6,
+      weeklyLessonsGoal: 3,
+      origin: 'empty',
+      sourcePlanId: null,
+      status: 'active',
+      includeOfficialDevotionals: false,
+      createdAt: '2026-12-07T12:00:00.000Z',
+      updatedAt: '2026-12-07T12:00:00.000Z',
+      version: 1,
+      deletedAt: null,
+    },
+    userB,
+  );
+
+  assert.equal(planA.user_id, userA);
+  assert.equal(planB.user_id, userB);
+  assert.notEqual(planA.user_id, planB.user_id);
+
+  const subjA = buildSubjectUpsertRow(
+    {
+      id: 'subj-exegese-1',
+      scope: userA,
+      academicPlanId: 'plan-2028',
+      name: 'Exegese do NT',
+      description: 'Epístolas Paulinas',
+      knowledgeArea: 'Bíblica',
+      plannedHours: 60,
+      learningObjectives: 'Tradução e análise sintática',
+      color: '#5275C8',
+      iconKey: 'scale',
+      sortOrder: 1,
+      origin: 'custom',
+      officialDisciplineKey: null,
+      status: 'active',
+      createdAt: '2026-12-07T12:00:00.000Z',
+      updatedAt: '2026-12-07T12:00:00.000Z',
+      version: 1,
+      deletedAt: null,
+    },
+    userA,
+  );
+  assert.equal(subjA.user_id, userA);
+  assert.equal(subjA.academic_plan_id, 'plan-2028');
+
+  const bookA = buildBookUpsertRow(
+    {
+      id: 'book-inst-1',
+      scope: userA,
+      title: 'Institutas da Religião Cristã',
+      author: 'João Calvino',
+      publisher: 'Cultura Cristã',
+      edition: '1ª',
+      publicationYear: 2006,
+      isbn: '978-85-7622-100-0',
+      totalPages: 480,
+      language: 'Português',
+      category: 'Teologia Sistemática',
+      format: 'Kindle',
+      description: 'Vol. 1',
+      coverUrl: '',
+      referenceUrl: '',
+      notes: '',
+      chapters: ['Livro I'],
+      readingStatus: 'Em andamento',
+      pagesRead: 120,
+      chaptersCompleted: 1,
+      startedAt: '2026-12-01',
+      completedAt: null,
+      readingHistory: [],
+      favorite: true,
+      archived: false,
+      origin: 'custom',
+      officialBookId: null,
+      createdAt: '2026-12-07T12:00:00.000Z',
+      updatedAt: '2026-12-07T12:00:00.000Z',
+      version: 2,
+      deletedAt: null,
+    },
+    userA,
+  );
+  assert.equal(bookA.user_id, userA);
+  assert.equal(bookA.book_format, 'Kindle');
+  assert.equal(bookA.reading_status, 'Em andamento');
+
+  // Verify topological FK sync ordering: academic_plan < subject < book < subject_book < custom_lesson
+  assert.ok(outboxDependencyRank('academic_plan') < outboxDependencyRank('subject'));
+  assert.ok(outboxDependencyRank('subject') < outboxDependencyRank('book'));
+  assert.ok(outboxDependencyRank('book') < outboxDependencyRank('subject_book'));
+  assert.ok(outboxDependencyRank('subject_book') < outboxDependencyRank('custom_lesson'));
 });

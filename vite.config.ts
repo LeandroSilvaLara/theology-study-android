@@ -95,7 +95,7 @@ export default defineConfig({
         ]
       },
       workbox: {
-        cacheId: 'plano-teologico-v4-2-live',
+        cacheId: 'plano-teologico-v4-3-homolog',
         cleanupOutdatedCaches: true,
         skipWaiting: true,
         clientsClaim: true,

@@ -31,8 +31,14 @@ import {
 import { computeBackoffMs, createOfficial2027Plan, resolveSyncConflict } from './planEngine';
 import { validateSupabasePublicConfig } from './supabaseConfig';
 
-const rawSupabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
-const rawSupabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
+const rawSupabaseUrl =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_URL as string | undefined)
+    : undefined;
+const rawSupabaseAnonKey =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)
+    : undefined;
 
 export const supabaseConfigValidation = validateSupabasePublicConfig(rawSupabaseUrl, rawSupabaseAnonKey);
 export const cloudConfigured = supabaseConfigValidation.configured;
@@ -104,6 +110,113 @@ export function mapSupabaseUser(user: SupabaseAuthUser | null | undefined): Auth
   };
 }
 
+export const EXTERNAL_AUTH_ACTION_PARAM = 'auth_action';
+export const EXTERNAL_AUTH_GOOGLE_SIGNIN = 'google_signin';
+export const EXTERNAL_AUTH_GOOGLE_SWITCH = 'google_switch';
+
+/**
+ * Detecta se a aplicação está executando dentro de um <iframe> (ex.: preview incorporado do Google AI Studio),
+ * onde o Google bloqueia accounts.google.com via `X-Frame-Options: DENY` e o navegador particiona o localStorage.
+ */
+export function isEmbeddedInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Monta a URL da própria aplicação para abrir em aba externa (top-level) e iniciar o fluxo PKCE
+ * diretamente no storage não particionado, garantindo que `code_verifier` e `?code=` compartilhem o mesmo contexto.
+ */
+export function buildExternalGoogleAuthUrl(options?: {
+  switchAccount?: boolean;
+  currentHref?: string;
+}): string {
+  const baseHref =
+    options?.currentHref ?? (typeof window !== 'undefined' ? window.location.href : 'http://localhost:3000/');
+  const url = new URL(baseHref);
+  url.searchParams.delete('code');
+  url.searchParams.delete('state');
+  url.searchParams.delete('error');
+  url.searchParams.delete('error_code');
+  url.searchParams.delete('error_description');
+  url.searchParams.set(
+    EXTERNAL_AUTH_ACTION_PARAM,
+    options?.switchAccount ? EXTERNAL_AUTH_GOOGLE_SWITCH : EXTERNAL_AUTH_GOOGLE_SIGNIN,
+  );
+  url.hash = '';
+  return url.toString();
+}
+
+/**
+ * Lê e consome o parâmetro `?auth_action=google_signin|google_switch` na janela top-level,
+ * limpando a URL sem recarregar a página para evitar loops de redirecionamento.
+ */
+export function consumeExternalAuthIntent(currentHref?: string): 'signin' | 'switch' | null {
+  const href = currentHref ?? (typeof window !== 'undefined' ? window.location.href : '');
+  if (!href) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(href);
+  } catch {
+    return null;
+  }
+  const action = parsed.searchParams.get(EXTERNAL_AUTH_ACTION_PARAM);
+  if (action !== EXTERNAL_AUTH_GOOGLE_SIGNIN && action !== EXTERNAL_AUTH_GOOGLE_SWITCH) {
+    return null;
+  }
+
+  if (!currentHref && typeof window !== 'undefined') {
+    try {
+      parsed.searchParams.delete(EXTERNAL_AUTH_ACTION_PARAM);
+      window.history.replaceState({}, document.title, parsed.pathname + parsed.search + parsed.hash);
+    } catch {
+      // Ignore history replace errors in restricted sandboxes
+    }
+  }
+
+  return action === EXTERNAL_AUTH_GOOGLE_SWITCH ? 'switch' : 'signin';
+}
+
+export function hasOAuthCallbackCode(search?: string): boolean {
+  const query = search ?? (typeof window !== 'undefined' ? window.location.search : '');
+  return new URLSearchParams(query).has('code');
+}
+
+export function stripOAuthCallbackParams(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('code');
+    cleanUrl.searchParams.delete('state');
+    cleanUrl.searchParams.delete('error');
+    cleanUrl.searchParams.delete('error_code');
+    cleanUrl.searchParams.delete('error_description');
+    window.history.replaceState({}, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+  } catch {
+    // Ignore history replace errors
+  }
+}
+
+export function translateOAuthCallbackError(rawMessage?: string | null): string {
+  const lower = (rawMessage ?? '').toLowerCase();
+  if (lower.includes('code verifier') || lower.includes('flow_state_not_found') || lower.includes('pkce')) {
+    return 'O código de segurança PKCE não foi encontrado nesta aba. Inicie o login com Google diretamente em uma aba externa do navegador e conclua o retorno na mesma aba.';
+  }
+  if (lower.includes('invalid_grant') || lower.includes('expired')) {
+    return 'O código de autorização do Google expirou ou já foi utilizado. Clique novamente em "Entrar com Google".';
+  }
+  if (lower.includes('access_denied') || lower.includes('cancel')) {
+    return 'Login com Google cancelado. Você pode continuar no modo offline ou tentar novamente quando quiser.';
+  }
+  return rawMessage
+    ? `Não foi possível concluir a troca de sessão com o Google: ${rawMessage}`
+    : 'Não foi possível concluir a autenticação com Google. Tente novamente.';
+}
+
 /**
  * Traduz erros de callback OAuth na URL (ex.: cancelamento pelo usuário) para mensagem amigável em pt-BR
  * e limpa os parâmetros sensíveis da barra de endereço sem recarregar a página.
@@ -148,6 +261,11 @@ export async function signInWithGoogle(options?: { switchAccount?: boolean }): P
     throw new Error(
       supabaseConfigError ||
         'A sincronização em nuvem ainda não está ativada nesta compilação. Você pode continuar usando todos os recursos no modo local offline.',
+    );
+  }
+  if (isEmbeddedInIframe()) {
+    throw new Error(
+      'O Google bloqueia autenticação dentro de painéis incorporados (X-Frame-Options: DENY). Use o botão "Abrir em nova aba para entrar com Google" para autenticar preservando o código PKCE.',
     );
   }
   const redirectTo =
@@ -730,7 +848,7 @@ async function hydrateAssignmentForPush(
   return null;
 }
 
-function buildPlanUpsertRow(p: AcademicPlanRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+export function buildPlanUpsertRow(p: AcademicPlanRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
   const year = sanitizePlanYear(p.year);
   return {
     id: p.id,
@@ -758,7 +876,7 @@ function buildPlanUpsertRow(p: AcademicPlanRecord, userId: string, versionOverri
   };
 }
 
-function buildSubjectUpsertRow(s: SubjectRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+export function buildSubjectUpsertRow(s: SubjectRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
   return {
     id: s.id,
     user_id: userId,
@@ -783,7 +901,7 @@ function buildSubjectUpsertRow(s: SubjectRecord, userId: string, versionOverride
   };
 }
 
-function buildBookUpsertRow(b: BookRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+export function buildBookUpsertRow(b: BookRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
   return {
     id: b.id,
     user_id: userId,
