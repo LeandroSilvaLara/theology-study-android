@@ -215,6 +215,11 @@ fun TheologySyncStatus(
             PlanoTheme.extendedColors.chartBlue
         )
         CloudSyncState.Syncing -> Triple("Sincronizando...", Icons.Outlined.Sync, MaterialTheme.colorScheme.primary)
+        is CloudSyncState.Partial -> Triple(
+            "Parcial (${syncState.pendingCount})",
+            Icons.Outlined.ErrorOutline,
+            PlanoTheme.extendedColors.warning
+        )
         is CloudSyncState.Synced -> Triple("Sincronizado", Icons.Outlined.CloudDone, PlanoTheme.extendedColors.success)
         is CloudSyncState.Error -> Triple("Erro de sync", Icons.Outlined.ErrorOutline, MaterialTheme.colorScheme.error)
     }
@@ -272,6 +277,8 @@ fun TheologySyncDialog(
                             "Conectado como ${syncState.userEmail}. Alterações pendentes no Outbox: $pendingCount."
                         CloudSyncState.Syncing ->
                             "Enviando e recebendo alterações incrementais..."
+                        is CloudSyncState.Partial ->
+                            "${syncState.message} (${syncState.userEmail}). Enviados: ${syncState.pushed}, recebidos: ${syncState.pulled}, pendentes: ${syncState.pendingCount}."
                         is CloudSyncState.Synced ->
                             "Sincronizado (${syncState.userEmail}). Enviados: ${syncState.pushed}, recebidos: ${syncState.pulled}."
                         is CloudSyncState.Error ->

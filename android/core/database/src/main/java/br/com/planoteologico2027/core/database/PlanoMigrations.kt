@@ -379,4 +379,20 @@ object PlanoMigrations {
             db.execSQL("ALTER TABLE custom_books ADD COLUMN bookFormat TEXT NOT NULL DEFAULT 'Físico'")
         }
     }
+
+    /**
+     * Migração não-destrutiva v4 -> v5 (Plano Teológico 4.5):
+     * Cria índices por `ownerUserId` nas tabelas dinâmicas multi-ano para isolamento multiusuário
+     * e filtragem rápida sem apagar ou reescrever registros locais existentes.
+     */
+    val MIGRATION_4_5 = object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_academic_plans_ownerUserId ON academic_plans(ownerUserId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subjects_ownerUserId ON subjects(ownerUserId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_books_ownerUserId ON custom_books(ownerUserId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_subject_books_ownerUserId ON subject_books(ownerUserId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_lessons_ownerUserId ON custom_lessons(ownerUserId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_custom_assignments_ownerUserId ON custom_assignments(ownerUserId)")
+        }
+    }
 }

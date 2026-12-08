@@ -285,14 +285,19 @@ test('Room v2 MIGRATION_1_2 aligns with entity columns and DatabaseModule regist
     assert.ok(migrationFile.includes(`ALTER TABLE sync_queue ADD COLUMN ${col}`), `Missing sync_queue column ${col} in MIGRATION_1_2`);
     assert.ok(entitiesFile.includes(`val ${col}:`), `Missing sync_queue field ${col} in PlanoEntities.kt`);
   }
-  assert.ok(dbFile.includes('version = 4'), 'PlanoDatabase must be at version 4');
+  assert.ok(dbFile.includes('version = 5'), 'PlanoDatabase must be at version 5');
   assert.ok(dbFile.includes('exportSchema = true'), 'PlanoDatabase must enable exportSchema = true');
   assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_1_2'), 'DatabaseModule must register MIGRATION_1_2');
   assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_2_3'), 'DatabaseModule must register MIGRATION_2_3');
   assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_3_4'), 'DatabaseModule must register MIGRATION_3_4');
+  assert.ok(dbModuleFile.includes('PlanoMigrations.MIGRATION_4_5'), 'DatabaseModule must register MIGRATION_4_5');
   assert.ok(
     migrationFile.includes('ALTER TABLE custom_books ADD COLUMN bookFormat'),
     'MIGRATION_3_4 must add bookFormat column to custom_books non-destructively'
+  );
+  assert.ok(
+    migrationFile.includes('index_academic_plans_ownerUserId'),
+    'MIGRATION_4_5 must add multi-user ownerUserId indexes non-destructively'
   );
 });
 

@@ -424,6 +424,14 @@ sealed interface CloudSyncState {
     data object LocalOnly : CloudSyncState
     data class Ready(val userEmail: String, val pendingCount: Int) : CloudSyncState
     data object Syncing : CloudSyncState
+    data class Partial(
+        val userEmail: String,
+        val pulled: Int,
+        val pushed: Int,
+        val pendingCount: Int,
+        val failedCount: Int,
+        val message: String
+    ) : CloudSyncState
     data class Synced(val userEmail: String, val pulled: Int, val pushed: Int, val syncedAtEpochMillis: Long) : CloudSyncState
     data class Error(val message: String) : CloudSyncState
 }

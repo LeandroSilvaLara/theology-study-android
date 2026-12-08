@@ -364,26 +364,42 @@ export const DEFAULT_PREFERENCES = (scope = 'guest'): UserWebPreferences => ({
   updatedAt: new Date().toISOString(),
 });
 
+const SCOPED_TABLES_TO_MIGRATE = [
+  'notes',
+  'journal',
+  'studySessions',
+  'flashcards',
+  'quizAttempts',
+  'highlights',
+  'academicPlans',
+  'subjects',
+  'customBooks',
+  'subjectBooks',
+  'customLessons',
+  'customAssignments',
+] as const;
+
 class StudyDatabase extends Dexie {
   records!: Table<ProgressRecord, string>;
   meta!: Table<{ key: string; value: string }, string>;
-  notes!: Table<TheologicalNote, string>;
-  journal!: Table<DevotionalJournalEntry, string>;
-  studySessions!: Table<StudySessionRecord, string>;
-  flashcards!: Table<FlashcardRecord, string>;
-  quizAttempts!: Table<QuizAttemptRecord, string>;
+  notes!: Table<TheologicalNote, [string, string]>;
+  journal!: Table<DevotionalJournalEntry, [string, string]>;
+  studySessions!: Table<StudySessionRecord, [string, string]>;
+  flashcards!: Table<FlashcardRecord, [string, string]>;
+  quizAttempts!: Table<QuizAttemptRecord, [string, string]>;
+  highlights!: Table<TextHighlight, [string, string]>;
   favorites!: Table<FavoriteItem, string>;
-  highlights!: Table<TextHighlight, string>;
   preferences!: Table<UserWebPreferences, string>;
 
-  // Version 3: Multi-year plans, dynamic subjects, dynamic library, M:N links, custom lessons/assignments, sync outbox
-  academicPlans!: Table<AcademicPlanRecord, string>;
-  subjects!: Table<SubjectRecord, string>;
-  customBooks!: Table<BookRecord, string>;
-  subjectBooks!: Table<SubjectBookCrossRef, string>;
-  customLessons!: Table<CustomLessonRecord, string>;
-  customAssignments!: Table<CustomAssignmentRecord, string>;
+  // Version 3 -> 6: Composite [scope+id] primary keys prevent multi-user collisions on deterministic IDs (e.g. plan-official-2027)
+  academicPlans!: Table<AcademicPlanRecord, [string, string]>;
+  subjects!: Table<SubjectRecord, [string, string]>;
+  customBooks!: Table<BookRecord, [string, string]>;
+  subjectBooks!: Table<SubjectBookCrossRef, [string, string]>;
+  customLessons!: Table<CustomLessonRecord, [string, string]>;
+  customAssignments!: Table<CustomAssignmentRecord, [string, string]>;
   syncOutbox!: Table<SyncOutboxItem, string>;
+  _migrationBackup!: Table<{ tableName: string; rows: Array<Record<string, unknown>> }, string>;
 
   constructor() {
     super('plano-teologico-2027');
@@ -424,7 +440,6 @@ class StudyDatabase extends Dexie {
         syncOutbox: '&id, scope, entityType, entityId, syncedAt, nextRetryAt, updatedAt',
       })
       .upgrade(async tx => {
-        // Non-destructive upgrade: tag legacy v1/v2 personal records with the initial 2027 plan ID
         await tx
           .table('records')
           .toCollection()
@@ -439,6 +454,87 @@ class StudyDatabase extends Dexie {
             if (!row.activePlanId) row.activePlanId = OFFICIAL_PLAN_2027_ID;
             if (row.autoSync === undefined) row.autoSync = true;
           });
+      });
+
+    // Version 4 (Stage 1/3): Non-destructive snapshot of all 12 single-PK tables before composite PK migration
+    this.version(4)
+      .stores({
+        _migrationBackup: '&tableName',
+      })
+      .upgrade(async tx => {
+        const snapshot: Record<string, Array<Record<string, unknown>>> = {};
+        for (const tableName of SCOPED_TABLES_TO_MIGRATE) {
+          const rows = (await tx.table(tableName).toArray()) as Array<Record<string, unknown>>;
+          const normalized = rows.map(row => ({
+            ...row,
+            scope: typeof row.scope === 'string' && row.scope.trim() ? row.scope : 'guest',
+          }));
+          snapshot[tableName] = normalized;
+          await tx.table('_migrationBackup').put({ tableName, rows: normalized });
+        }
+        await tx.table('meta').put({
+          key: 'pre-v45-composite-pk-snapshot',
+          value: JSON.stringify({
+            capturedAt: new Date().toISOString(),
+            schemaFrom: 3,
+            schemaTo: 6,
+            counts: Object.fromEntries(Object.entries(snapshot).map(([k, v]) => [k, v.length])),
+          }),
+        });
+      });
+
+    // Version 5 (Stage 2/3): Drop legacy &id object stores so IndexedDB allows keyPath change to [scope+id]
+    this.version(5).stores({
+      notes: null,
+      journal: null,
+      studySessions: null,
+      flashcards: null,
+      quizAttempts: null,
+      highlights: null,
+      academicPlans: null,
+      subjects: null,
+      customBooks: null,
+      subjectBooks: null,
+      customLessons: null,
+      customAssignments: null,
+    });
+
+    // Version 6 (Stage 3/3): Recreate all 12 stores with composite [scope+id] primary keys and restore every row intact
+    this.version(6)
+      .stores({
+        records: '&key, scope, academicPlanId, entityType, entityId, updatedAt, syncedAt',
+        meta: '&key',
+        notes: '[scope+id], id, scope, academicPlanId, discipline, favorite, updatedAt',
+        journal: '[scope+id], id, scope, academicPlanId, date, updatedAt',
+        studySessions: '[scope+id], id, scope, academicPlanId, date, discipline, completedAt',
+        flashcards: '[scope+id], id, scope, academicPlanId, discipline, dueDate, updatedAt',
+        quizAttempts: '[scope+id], id, scope, academicPlanId, discipline, completedAt',
+        favorites: '&key, scope, kind, targetId, createdAt',
+        highlights: '[scope+id], id, scope, targetType, targetId, createdAt',
+        preferences: '&key',
+        academicPlans: '[scope+id], id, scope, year, status, updatedAt, deletedAt',
+        subjects: '[scope+id], id, scope, academicPlanId, status, sortOrder, updatedAt, deletedAt',
+        customBooks: '[scope+id], id, scope, origin, officialBookId, readingStatus, archived, updatedAt, deletedAt',
+        subjectBooks: '[scope+id], id, scope, academicPlanId, subjectId, bookId, [scope+subjectId+bookId], updatedAt, deletedAt',
+        customLessons: '[scope+id], id, scope, academicPlanId, subjectId, date, archived, updatedAt, deletedAt',
+        customAssignments: '[scope+id], id, scope, academicPlanId, subjectId, date, archived, updatedAt, deletedAt',
+        syncOutbox: '&id, scope, entityType, entityId, syncedAt, nextRetryAt, updatedAt',
+        _migrationBackup: '&tableName',
+      })
+      .upgrade(async tx => {
+        for (const tableName of SCOPED_TABLES_TO_MIGRATE) {
+          const entry = (await tx.table('_migrationBackup').get(tableName)) as
+            | { tableName: string; rows: Array<Record<string, unknown>> }
+            | undefined;
+          if (!entry?.rows?.length) continue;
+          const validRows = entry.rows.filter(
+            row => typeof row.id === 'string' && row.id.length > 0 && typeof row.scope === 'string' && row.scope.length > 0,
+          );
+          if (validRows.length > 0) {
+            await tx.table(tableName).bulkPut(validRows);
+          }
+        }
+        await tx.table('_migrationBackup').clear();
       });
   }
 }
@@ -455,6 +551,8 @@ export const favoriteKey = (kind: FavoriteItem['kind'], targetId: string, scope 
 
 export const outboxKey = (scope: string, entityType: SyncEntityType, entityId: string) =>
   `${scope}:${entityType}:${entityId}`;
+
+export const scopedKey = (scope: string, id: string): [string, string] => [scope, id];
 
 export async function enqueueSyncOutbox(params: {
   scope: string;
@@ -526,9 +624,187 @@ export async function enqueueSyncOutbox(
   });
 }
 
-export async function getPendingOutboxCount(scope: string): Promise<number> {
-  const all = await db.syncOutbox.where('scope').equals(scope).toArray();
-  return all.filter(item => !item.syncedAt).length;
+/**
+ * Optimistic Outbox commit guard (Plano Teológico 4.5):
+ * Nunca marca como sincronizada uma versão antiga se o usuário tiver editado a mesma entidade
+ * enquanto a requisição HTTP estava em andamento.
+ */
+export async function commitOutboxItemSynced(
+  id: string,
+  expectedVersion: number,
+  expectedUpdatedAt: string,
+  syncedAtIso: string,
+): Promise<boolean> {
+  return db.transaction('rw', db.syncOutbox, async () => {
+    const latest = await db.syncOutbox.get(id);
+    if (!latest) return false;
+    if (latest.version !== expectedVersion || latest.updatedAt !== expectedUpdatedAt) {
+      return false;
+    }
+    await db.syncOutbox.put({
+      ...latest,
+      syncedAt: syncedAtIso,
+      lastError: null,
+      nextRetryAt: null,
+    });
+    return true;
+  });
+}
+
+export async function recordOutboxItemFailure(
+  id: string,
+  expectedVersion: number,
+  expectedUpdatedAt: string,
+  errorMessage: string,
+  nextRetryAtIso: string,
+): Promise<boolean> {
+  return db.transaction('rw', db.syncOutbox, async () => {
+    const latest = await db.syncOutbox.get(id);
+    if (!latest) return false;
+    if (latest.version !== expectedVersion || latest.updatedAt !== expectedUpdatedAt) {
+      return false;
+    }
+    await db.syncOutbox.put({
+      ...latest,
+      retryCount: latest.retryCount + 1,
+      nextRetryAt: nextRetryAtIso,
+      lastError: errorMessage,
+    });
+    return true;
+  });
+}
+
+export interface OutboxAuditSummary {
+  totalUnsynced: number;
+  eligibleNowCount: number;
+  awaitingRetryCount: number;
+  erroredCount: number;
+  privateLocalOnlyCount: number;
+  seedImportedCount: number;
+  userPersonalCount: number;
+  earliestNextRetryAt: string | null;
+  byEntityType: Partial<Record<SyncEntityType, number>>;
+  sampleErrors: Array<{ entityType: SyncEntityType; entityId: string; lastError: string; retryCount: number }>;
+}
+
+export function isOutboxItemBlockedByPrivacy(
+  item: Pick<SyncOutboxItem, 'entityType' | 'isPrivateContent'>,
+  privacy?: { allowPrivateNotesSync?: boolean; allowJournalSync?: boolean },
+): boolean {
+  if (!item.isPrivateContent) return false;
+  if (item.entityType === 'note') return !privacy?.allowPrivateNotesSync;
+  if (item.entityType === 'devotional_journal') return !privacy?.allowJournalSync;
+  return true;
+}
+
+export function classifyOutboxItems(
+  items: SyncOutboxItem[],
+  privacy?: { allowPrivateNotesSync?: boolean; allowJournalSync?: boolean },
+  nowMs = Date.now(),
+): OutboxAuditSummary {
+  const unsynced = items.filter(item => !item.syncedAt);
+  let eligibleNowCount = 0;
+  let awaitingRetryCount = 0;
+  let erroredCount = 0;
+  let privateLocalOnlyCount = 0;
+  let seedImportedCount = 0;
+  let userPersonalCount = 0;
+  let earliestRetryMs: number | null = null;
+  const byEntityType: Partial<Record<SyncEntityType, number>> = {};
+  const sampleErrors: OutboxAuditSummary['sampleErrors'] = [];
+
+  for (const item of unsynced) {
+    byEntityType[item.entityType] = (byEntityType[item.entityType] ?? 0) + 1;
+
+    const isSeed = item.payload?.source === 'library_import_seed';
+    if (isSeed) {
+      seedImportedCount++;
+    } else {
+      userPersonalCount++;
+    }
+
+    if (isOutboxItemBlockedByPrivacy(item, privacy)) {
+      privateLocalOnlyCount++;
+      continue;
+    }
+
+    if (item.lastError) {
+      erroredCount++;
+      if (sampleErrors.length < 10) {
+        sampleErrors.push({
+          entityType: item.entityType,
+          entityId: item.entityId,
+          lastError: item.lastError,
+          retryCount: item.retryCount,
+        });
+      }
+    }
+
+    const retryMs = item.nextRetryAt ? Date.parse(item.nextRetryAt) : Number.NaN;
+    if (Number.isFinite(retryMs) && retryMs > nowMs) {
+      awaitingRetryCount++;
+      if (earliestRetryMs === null || retryMs < earliestRetryMs) {
+        earliestRetryMs = retryMs;
+      }
+    } else {
+      eligibleNowCount++;
+    }
+  }
+
+  return {
+    totalUnsynced: unsynced.length,
+    eligibleNowCount,
+    awaitingRetryCount,
+    erroredCount,
+    privateLocalOnlyCount,
+    seedImportedCount,
+    userPersonalCount,
+    earliestNextRetryAt: earliestRetryMs !== null ? new Date(earliestRetryMs).toISOString() : null,
+    byEntityType,
+    sampleErrors,
+  };
+}
+
+export async function inspectOutboxAudit(
+  scope: string,
+  privacy?: { allowPrivateNotesSync?: boolean; allowJournalSync?: boolean },
+): Promise<OutboxAuditSummary> {
+  const items = await db.syncOutbox.where('scope').equals(scope).toArray();
+  return classifyOutboxItems(items, privacy);
+}
+
+export async function resetOutboxRetryBackoff(scope: string): Promise<number> {
+  const items = await db.syncOutbox.where('scope').equals(scope).toArray();
+  let updated = 0;
+  for (const item of items) {
+    if (!item.syncedAt && item.nextRetryAt) {
+      await db.syncOutbox.put({ ...item, nextRetryAt: null });
+      updated++;
+    }
+  }
+  return updated;
+}
+
+export async function getPendingOutboxCount(
+  scope: string,
+  privacy?: { allowPrivateNotesSync?: boolean; allowJournalSync?: boolean },
+): Promise<number> {
+  const audit = await inspectOutboxAudit(scope, privacy);
+  return audit.eligibleNowCount + audit.awaitingRetryCount;
+}
+
+export async function getSyncCursor(userId: string): Promise<string | null> {
+  const row = await db.meta.get(`sync-cursor:${userId}`);
+  return row?.value?.trim() ? row.value.trim() : null;
+}
+
+export async function setSyncCursor(userId: string, cursorIso: string | null): Promise<void> {
+  const key = `sync-cursor:${userId}`;
+  if (!cursorIso) {
+    await db.meta.delete(key);
+    return;
+  }
+  await db.meta.put({ key, value: cursorIso });
 }
 
 export async function getRecord(
@@ -633,6 +909,7 @@ export async function deleteScopeRecords(scope: string): Promise<void> {
       await db.syncOutbox.where('scope').equals(scope).delete();
     },
   );
+  await setSyncCursor(scope, null);
 }
 
 export async function loadPreferences(scope = 'guest'): Promise<UserWebPreferences> {
@@ -650,4 +927,65 @@ export async function savePreferences(scope: string, patch: Partial<UserWebPrefe
   };
   await db.preferences.put(next);
   return next;
+}
+
+export async function exportFullScopeBackup(scope: string): Promise<Record<string, unknown>> {
+  const [
+    records,
+    preferences,
+    academicPlans,
+    subjects,
+    customBooks,
+    subjectBooks,
+    customLessons,
+    customAssignments,
+    notes,
+    journal,
+    studySessions,
+    flashcards,
+    quizAttempts,
+    favorites,
+    highlights,
+    syncOutbox,
+  ] = await Promise.all([
+    db.records.where('scope').equals(scope).toArray(),
+    loadPreferences(scope),
+    db.academicPlans.where('scope').equals(scope).toArray(),
+    db.subjects.where('scope').equals(scope).toArray(),
+    db.customBooks.where('scope').equals(scope).toArray(),
+    db.subjectBooks.where('scope').equals(scope).toArray(),
+    db.customLessons.where('scope').equals(scope).toArray(),
+    db.customAssignments.where('scope').equals(scope).toArray(),
+    db.notes.where('scope').equals(scope).toArray(),
+    db.journal.where('scope').equals(scope).toArray(),
+    db.studySessions.where('scope').equals(scope).toArray(),
+    db.flashcards.where('scope').equals(scope).toArray(),
+    db.quizAttempts.where('scope').equals(scope).toArray(),
+    db.favorites.where('scope').equals(scope).toArray(),
+    db.highlights.where('scope').equals(scope).toArray(),
+    db.syncOutbox.where('scope').equals(scope).toArray(),
+  ]);
+
+  return {
+    schemaVersion: 4,
+    appVersion: '4.5.0',
+    exportedAt: new Date().toISOString(),
+    scope,
+    preferences,
+    records,
+    academicPlans,
+    subjects,
+    customBooks,
+    subjectBooks,
+    customLessons,
+    customAssignments,
+    notes,
+    journal,
+    studySessions,
+    flashcards,
+    quizAttempts,
+    favorites,
+    highlights,
+    syncOutbox,
+  };
 }

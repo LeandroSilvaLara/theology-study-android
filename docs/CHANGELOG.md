@@ -1,5 +1,26 @@
 # Changelog — Plano Teológico
 
+## [4.5.0] — Definitiva Google Auth PKCE, SyncCoordinator Single-Flight, Dexie v6 Multiusuário & Central de Sincronização Honesta
+
+### Adicionado e Corrigido
+- **Autenticação Google OAuth PKCE S256 (Estratégia Única — Web)**:
+  - Singleton `initializeAuthSessionOnce()` compatível com React StrictMode usando exclusivamente `detectSessionInUrl: true` (eliminada qualquer chamada duplicada manual a `exchangeCodeForSession`).
+  - Handoff confiável para fora de iframes (`?auth_action=google_signin` / `?auth_action=google_switch`) com limpeza automática da URL e mensagens de erro claras em pt-BR.
+  - Validação ativa de sessão (`verifyAuthenticatedSessionUser`) antes de gravar em qualquer tabela.
+- **Motor de Sincronização Honesto & `SyncCoordinator` (`src/lib/syncCoordinator.ts`)**:
+  - Single-flight mutex por usuário, coalescência de disparos concorrentes, debounce de mutações, timer exato de backoff exponencial (`nextRetryAt`, eliminando loop infinito), cancelamento por `epoch` no logout/troca de conta e coordenação entre abas (Web Locks + `BroadcastChannel`).
+  - Novo estado **`partial` (`Sincronização parcial`)** na Web e no Android (`CloudSyncState.Partial`): o aplicativo **nunca** exibe "Tudo atualizado" nem avança `lastSyncedAt` / cursor incremental se houver falhas ou itens sincronizáveis pendentes.
+  - Pull incremental paginado (`500` registros/página) nas 8 tabelas, auto-ensure não-destrutivo de registros pais (`ignoreDuplicates: true` / `Prefer: resolution=ignore-duplicates`) e guarda otimista do Outbox (`commitOutboxItemSynced` / `markSyncedIfUnchanged`).
+- **Isolamento Multiusuário Não-Destrutivo & Auditoria dos 347 Livros Seed**:
+  - Migração Dexie em 3 estágios **v3 → v4 (backup) → v5 → v6 (`[scope+id]`)** preservando 100% dos registros locais e permitindo múltiplos usuários no mesmo navegador sem colisão de `plan-official-2027`.
+  - Importação da biblioteca seed (`libraryImportSeed.json`, 347 obras) tornada idempotente com IDs determinísticos (`seed-lib-...`) e classificação separada na Central de Sincronização (`Alterações pessoais` vs `Acervo importado` vs `Privados locais`).
+  - Nova **Central de Sincronização 4.5** (`TheologySyncDialog` + `SyncSettingsPage`) com métricas reais (Enviados, Recebidos, Pendentes, Erros, Privados locais), painel expansível `Visualizar detalhes`, `Tentar novamente` e **Exportar / Restaurar backup JSON**.
+- **PostgreSQL v5, PWA Cache v4.5 & Alinhamento Android Nativo**:
+  - Nova migração SQL não-destrutiva `supabase/migrations/202612070002_sync_v45_rls_and_entities.sql` (`quiz_attempt`, `highlight`, política `owner_update` em `subject_books`, índices incrementais).
+  - Workbox `cacheId` atualizado para `'plano-teologico-v4-5-sync'`.
+  - Android alinhado com Room v5 (`MIGRATION_4_5` — índices `ownerUserId`), `syncMutex.withLock`, pull paginado, `resolution=ignore-duplicates`, `markSyncedIfUnchanged` e `CloudSyncState.Partial` na UI Compose.
+  - Novo guia [`docs/CLOUD_SYNC_TROUBLESHOOTING.md`](CLOUD_SYNC_TROUBLESHOOTING.md) e suíte expandida (`src/lib/syncCoordinator.test.ts` + novos testes em `src/lib/syncContract.test.ts`).
+
 ## [4.2.0] — Prontidão de Produção: Google Auth Zero-Config, Sync Bidirecional v4, Pipeline Nativo Android & UX Mobile
 
 ### Adicionado e Corrigido

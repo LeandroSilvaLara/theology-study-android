@@ -10,7 +10,8 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["year"]),
         Index(value = ["isActive"]),
-        Index(value = ["status"])
+        Index(value = ["status"]),
+        Index(value = ["ownerUserId"])
     ]
 )
 data class AcademicPlanEntity(
@@ -45,7 +46,8 @@ data class AcademicPlanEntity(
     indices = [
         Index(value = ["academicPlanId"]),
         Index(value = ["academicPlanId", "sortOrder"]),
-        Index(value = ["isArchived"])
+        Index(value = ["isArchived"]),
+        Index(value = ["ownerUserId"])
     ]
 )
 data class SubjectEntity(
@@ -73,7 +75,8 @@ data class SubjectEntity(
         Index(value = ["title"]),
         Index(value = ["author"]),
         Index(value = ["status"]),
-        Index(value = ["officialBookId"])
+        Index(value = ["officialBookId"]),
+        Index(value = ["ownerUserId"])
     ]
 )
 data class CustomBookEntity(
@@ -126,7 +129,8 @@ data class CustomBookEntity(
         Index(value = ["academicPlanId"]),
         Index(value = ["subjectId"]),
         Index(value = ["bookId"]),
-        Index(value = ["subjectId", "bookId"], unique = true)
+        Index(value = ["subjectId", "bookId"], unique = true),
+        Index(value = ["ownerUserId"])
     ]
 )
 data class SubjectBookCrossRefEntity(
@@ -170,7 +174,8 @@ data class SubjectBookCrossRefEntity(
     indices = [
         Index(value = ["academicPlanId"]),
         Index(value = ["subjectId"]),
-        Index(value = ["dateIso"])
+        Index(value = ["dateIso"]),
+        Index(value = ["ownerUserId"])
     ]
 )
 data class CustomLessonEntity(
@@ -211,7 +216,8 @@ data class CustomLessonEntity(
     indices = [
         Index(value = ["academicPlanId"]),
         Index(value = ["subjectId"]),
-        Index(value = ["dateIso"])
+        Index(value = ["dateIso"]),
+        Index(value = ["ownerUserId"])
     ]
 )
 data class CustomAssignmentEntity(

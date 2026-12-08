@@ -263,6 +263,30 @@ interface UserProgressDao {
     @Query("UPDATE sync_queue SET syncedAtEpochMillis = :syncedAt, retryCount = 0, nextRetryAtEpochMillis = 0 WHERE entityKey = :entityKey")
     suspend fun markSynced(entityKey: String, syncedAt: Long)
 
+    @Query(
+        """
+        UPDATE sync_queue
+        SET syncedAtEpochMillis = :syncedAt, retryCount = 0, nextRetryAtEpochMillis = 0
+        WHERE entityKey = :entityKey
+          AND recordVersion = :expectedVersion
+          AND updatedAtEpochMillis = :expectedUpdatedAt
+        """
+    )
+    suspend fun markSyncedIfUnchanged(
+        entityKey: String,
+        expectedVersion: Int,
+        expectedUpdatedAt: Long,
+        syncedAt: Long
+    )
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM sync_queue
+        WHERE syncedAtEpochMillis IS NULL OR updatedAtEpochMillis > syncedAtEpochMillis
+        """
+    )
+    suspend fun countPendingSyncItems(): Int
+
     @Query("UPDATE sync_queue SET retryCount = :retryCount, nextRetryAtEpochMillis = :nextRetryAt WHERE entityKey = :entityKey")
     suspend fun markSyncRetry(entityKey: String, retryCount: Int, nextRetryAt: Long)
 

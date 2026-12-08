@@ -628,6 +628,7 @@ fun ProfileSettingsScreen(
                                 CloudSyncState.LocalOnly -> "Entre com sua conta Google acima para sincronizar planos, disciplinas e progresso entre celular e Web."
                                 is CloudSyncState.Ready -> "Conectado como ${s.userEmail}. Alterações pendentes: ${data.pendingSyncCount}."
                                 CloudSyncState.Syncing -> "Sincronizando alterações..."
+                                is CloudSyncState.Partial -> "${s.message} Enviados: ${s.pushed}, recebidos: ${s.pulled}."
                                 is CloudSyncState.Synced -> "Sincronizado (${s.userEmail}): ${s.pushed} enviado(s), ${s.pulled} recebido(s)."
                                 is CloudSyncState.Error -> "Não foi possível sincronizar: ${s.message}"
                             }

@@ -63,12 +63,13 @@ import {
   deleteScopeRecords,
   enqueueSyncOutbox,
   favoriteKey,
-  getPendingOutboxCount,
+  inspectOutboxAudit,
   loadPreferences,
   OFFICIAL_PLAN_2027_ID,
   recordKey,
   savePreferences,
   saveRecord,
+  scopedKey,
   type AcademicPlanRecord,
   type BookReadingStatus,
   type BookRecord,
@@ -78,6 +79,7 @@ import {
   type EntityType,
   type FavoriteItem,
   type FlashcardRecord,
+  type OutboxAuditSummary,
   type ProgressPayload,
   type ProgressRecord,
   type QuizAttemptRecord,
@@ -115,22 +117,21 @@ import {
 import {
   cloudConfigured,
   consumeExternalAuthIntent,
-  consumeOAuthRedirectError,
-  hasOAuthCallbackCode,
+  initializeAuthSessionOnce,
   inspectGuestMigrationNeed,
   isEmbeddedInIframe,
   mapSupabaseUser,
   migrateGuestDataToAccount,
   signInWithGoogle,
   signOutAccount,
-  stripOAuthCallbackParams,
   supabase,
   syncProgress,
-  translateOAuthCallbackError,
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
   type GuestMigrationSummary,
+  type SyncExecutionResult,
 } from './lib/supabase';
+import { SyncCoordinator, type SyncCoordinatorRunOutcome } from './lib/syncCoordinator';
 import { DashboardPage, type AppPage } from './pages/DashboardPage';
 import { PlansPage, type CreateOrDuplicatePlanInput } from './pages/PlansPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
@@ -244,8 +245,10 @@ export default function App() {
   const [syncDialogOpen, setSyncDialogOpen] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
-  const [syncStatusOverride, setSyncStatusOverride] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [syncStatusOverride, setSyncStatusOverride] = useState<'idle' | 'syncing' | 'synced' | 'partial' | 'error'>('idle');
   const [syncMessage, setSyncMessage] = useState('');
+  const [lastSyncReport, setLastSyncReport] = useState<SyncExecutionResult | null>(null);
+  const [outboxAudit, setOutboxAudit] = useState<OutboxAuditSummary | null>(null);
   const [guestMigration, setGuestMigration] = useState<GuestMigrationSummary | null>(null);
   const [toast, setToast] = useState('');
   const [restoreError, setRestoreError] = useState('');
@@ -263,8 +266,9 @@ export default function App() {
   const [prefsHydrated, setPrefsHydrated] = useState(false);
   const [oauthErrorNotice, setOauthErrorNotice] = useState('');
 
-  const syncTimer = useRef<number | null>(null);
+  const syncCoordinatorRef = useRef<SyncCoordinator<SyncCoordinatorRunOutcome> | null>(null);
   const initialSyncedUserRef = useRef<string | null>(null);
+  const prevOnlineRef = useRef<boolean>(typeof navigator === 'undefined' ? true : navigator.onLine);
 
   // Load all persisted Dexie v3 data for current scope (and idempotently seed official 2027 plan & subjects)
   const refreshAllData = useCallback(async () => {
@@ -300,7 +304,6 @@ export default function App() {
       attemptList,
       favList,
       hlList,
-      pendingCount,
     ] = await Promise.all([
       allRecords(scope),
       loadPreferences(scope),
@@ -315,8 +318,12 @@ export default function App() {
       db.quizAttempts.where('scope').equals(scope).reverse().sortBy('completedAt'),
       db.favorites.where('scope').equals(scope).reverse().sortBy('createdAt'),
       db.highlights.where('scope').equals(scope).reverse().sortBy('createdAt'),
-      getPendingOutboxCount(scope),
     ]);
+
+    const audit = await inspectOutboxAudit(scope, {
+      allowPrivateNotesSync: loadedPrefs.allowPrivateNotesSync,
+      allowJournalSync: loadedPrefs.allowJournalSync,
+    });
 
     setPlans(existingPlans.filter(p => !p.deletedAt).sort((a, b) => a.year - b.year || a.title.localeCompare(b.title)));
     setAllSubjects(existingSubjects.filter(s => !s.deletedAt));
@@ -333,7 +340,8 @@ export default function App() {
     setQuizAttempts(attemptList);
     setFavorites(favList);
     setHighlights(hlList);
-    setPendingOutboxCount(pendingCount);
+    setOutboxAudit(audit);
+    setPendingOutboxCount(audit.eligibleNowCount + audit.awaitingRetryCount);
     setPrefsHydrated(true);
   }, [scope]);
 
@@ -344,24 +352,12 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const importKindleLibrary = async () => {
-      const legacyMarkerKey = `library-kindle-import-v1:${scope}`;
       const markerKey = `library-kindle-import-v2:${scope}`;
       const marker = await db.meta.get(markerKey);
       if (marker || cancelled) return;
 
-      const legacyMarker = await db.meta.get(legacyMarkerKey);
-      if (legacyMarker) {
-        const previousImports = await db.customBooks
-          .where('scope')
-          .equals(scope)
-          .filter(item => (
-            (item.origin === 'custom' || item.origin === 'official_override')
-            && (item.formats?.length ?? 0) > 0
-          ))
-          .toArray();
-        await db.customBooks.bulkDelete(previousImports.map(item => item.id));
-      }
-
+      // Nunca apaga obras existentes do usuário: faz mesclagem estritamente idempotente por título normalizado
+      // e usa IDs determinísticos (`seed-lib-...`) para que múltiplos dispositivos nunca dupliquem o catálogo inicial.
       const existing = await db.customBooks.where('scope').equals(scope).toArray();
       const now = new Date().toISOString();
       let added = 0;
@@ -375,27 +371,33 @@ export default function App() {
         officialBooks.map(item => [normalizeLibraryTitle(String(item.Livro ?? item.title ?? '')), item]),
       );
 
-      for (const item of libraryImportSeed as Array<{
+      for (const [seedIndex, item] of (libraryImportSeed as Array<{
         title: string;
         author: string;
         category: string;
         formats: ('kindle' | 'physical')[];
         kindleStatus?: 'Adquirido' | 'Emprestado' | '';
         physicalNote?: string;
-      }>) {
+      }>).entries()) {
         const key = normalizeLibraryTitle(item.title);
         const current = existingByTitle.get(key);
         if (current) {
           const formats = Array.from(new Set([...(current.formats ?? []), ...item.formats]));
-          await db.customBooks.put({
-            ...current,
-            formats,
-            kindleStatus: current.kindleStatus || item.kindleStatus || '',
-            physicalNote: current.physicalNote || item.physicalNote || '',
-            updatedAt: now,
-            version: (current.version ?? 1) + 1,
-          });
-          merged += 1;
+          const changed =
+            formats.length !== (current.formats?.length ?? 0) ||
+            (!current.kindleStatus && Boolean(item.kindleStatus)) ||
+            (!current.physicalNote && Boolean(item.physicalNote));
+          if (changed) {
+            await db.customBooks.put({
+              ...current,
+              formats,
+              kindleStatus: current.kindleStatus || item.kindleStatus || '',
+              physicalNote: current.physicalNote || item.physicalNote || '',
+              updatedAt: now,
+              version: (current.version ?? 1) + 1,
+            });
+            merged += 1;
+          }
           continue;
         }
 
@@ -419,7 +421,7 @@ export default function App() {
             coverUrl: '',
             referenceUrl: '',
             notes: '',
-            technicalMetadata: {},
+            technicalMetadata: { importSource: 'library_import_seed' },
             formats: item.formats,
             kindleStatus: item.kindleStatus ?? '',
             physicalNote: item.physicalNote ?? '',
@@ -443,8 +445,9 @@ export default function App() {
           continue;
         }
 
-        const id = generateUuid();
-        await db.customBooks.put({
+        const slug = key.slice(0, 48).replace(/\s+/g, '-');
+        const id = `seed-lib-${String(seedIndex + 1).padStart(3, '0')}-${slug}`;
+        const createdRecord: BookRecord = {
           id,
           scope,
           title: item.title,
@@ -460,7 +463,7 @@ export default function App() {
           coverUrl: '',
           referenceUrl: '',
           notes: '',
-          technicalMetadata: {},
+          technicalMetadata: { importSource: 'library_import_seed' },
           formats: item.formats,
           kindleStatus: item.kindleStatus ?? '',
           physicalNote: item.physicalNote ?? '',
@@ -479,15 +482,25 @@ export default function App() {
           updatedAt: now,
           version: 1,
           deletedAt: null,
+        };
+        await db.customBooks.put(createdRecord);
+        existingByTitle.set(key, createdRecord);
+        // Tag transparente no Outbox para distinguir catálogo inicial (347 obras) de alterações pessoais
+        await enqueueSyncOutbox({
+          scope,
+          entityType: 'book',
+          entityId: id,
+          payload: { operation: 'upsert', source: 'library_import_seed' },
+          version: 1,
         });
-        existingByTitle.set(key, await db.customBooks.get(id) as BookRecord);
-        await enqueueSyncOutbox(scope, 'book', id, 'upsert');
         added += 1;
       }
 
       await db.meta.put({ key: markerKey, value: JSON.stringify({ added, merged, at: now }) });
       await refreshAllData();
-      setToast(`Biblioteca importada: ${added} obra(s) nova(s), ${merged} mesclada(s).`);
+      if (added > 0 || merged > 0) {
+        setToast(`Biblioteca importada: ${added} obra(s) nova(s), ${merged} mesclada(s).`);
+      }
     };
     void importKindleLibrary();
     return () => { cancelled = true; };
@@ -527,23 +540,11 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Real Supabase Google OAuth session listener + PKCE callback verification + external-tab handoff (RF01)
+  // Real Supabase Google OAuth session listener — single-strategy PKCE via detectSessionInUrl (v4.5)
   useEffect(() => {
-    const redirectErr = consumeOAuthRedirectError();
-    if (redirectErr) {
-      setOauthErrorNotice(redirectErr);
-      setSyncStatusOverride('error');
-      setSyncMessage(redirectErr);
-      setToast(redirectErr);
-    }
-
-    if (!supabase) return;
-    const client = supabase;
     let alive = true;
-    const hadOAuthCode = hasOAuthCallbackCode();
 
-    const handleSessionUser = async (rawUser: Parameters<typeof mapSupabaseUser>[0]) => {
-      const mapped = mapSupabaseUser(rawUser);
+    const handleSessionUser = async (mapped: AuthenticatedGoogleUser | null) => {
       if (!alive) return;
       setAuthUser(mapped);
       if (mapped) {
@@ -558,73 +559,54 @@ export default function App() {
       } else {
         initialSyncedUserRef.current = null;
         setGuestMigration(null);
+        setLastSyncReport(null);
       }
     };
 
     const bootstrapAuth = async () => {
-      try {
-        let { data, error } = await client.auth.getSession();
+      const initResult = await initializeAuthSessionOnce();
+      if (!alive) return;
 
-        // If an OAuth ?code= parameter is still present and no session was established automatically,
-        // attempt explicit PKCE code exchange and report a clear pt-BR diagnostic if it fails.
-        if (!data.session && typeof window !== 'undefined') {
-          const remainingCode = new URLSearchParams(window.location.search).get('code');
-          if (remainingCode) {
-            const exchanged = await client.auth.exchangeCodeForSession(remainingCode);
-            data = { session: exchanged.data.session };
-            error = exchanged.error;
-            stripOAuthCallbackParams();
-          }
-        }
+      if (initResult.callbackError) {
+        setOauthErrorNotice(initResult.callbackError);
+        setSyncStatusOverride('error');
+        setSyncMessage(initResult.callbackError);
+        setToast(initResult.callbackError);
+      }
 
-        if (!alive) return;
+      await handleSessionUser(initResult.user);
 
-        if (error || (hadOAuthCode && !data.session)) {
-          const friendly = translateOAuthCallbackError(error?.message);
-          stripOAuthCallbackParams();
-          setOauthErrorNotice(friendly);
-          setSyncStatusOverride('error');
-          setSyncMessage(friendly);
-          setToast(friendly);
-          await handleSessionUser(null);
-          return;
-        }
-
-        await handleSessionUser(data.session?.user);
-
-        // If opened in a top-level browser tab via ?auth_action=google_signin|google_switch,
-        // launch PKCE right here so code_verifier lives in unpartitioned top-level storage.
-        if (!isEmbeddedInIframe()) {
-          const externalIntent = consumeExternalAuthIntent();
-          if (externalIntent && (!data.session || externalIntent === 'switch')) {
-            setAuthLoading(true);
-            try {
-              await signInWithGoogle({ switchAccount: externalIntent === 'switch' });
-            } catch (err) {
-              const message = err instanceof Error ? err.message : 'Não foi possível iniciar o login com Google.';
-              if (alive) {
-                setOauthErrorNotice(message);
-                setSyncStatusOverride('error');
-                setSyncMessage(message);
-                setAuthLoading(false);
-              }
+      // Se aberto em aba top-level via ?auth_action=google_signin|google_switch,
+      // inicia PKCE diretamente aqui no storage não particionado.
+      if (!isEmbeddedInIframe() && supabase) {
+        const externalIntent = consumeExternalAuthIntent();
+        if (externalIntent && (!initResult.user || externalIntent === 'switch')) {
+          setAuthLoading(true);
+          try {
+            await signInWithGoogle({ switchAccount: externalIntent === 'switch' });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Não foi possível iniciar o login com Google.';
+            if (alive) {
+              setOauthErrorNotice(message);
+              setSyncStatusOverride('error');
+              setSyncMessage(message);
+              setAuthLoading(false);
             }
           }
         }
-      } catch (err) {
-        if (!alive) return;
-        const friendly = translateOAuthCallbackError(err instanceof Error ? err.message : undefined);
-        stripOAuthCallbackParams();
-        setOauthErrorNotice(friendly);
-        setSyncStatusOverride('error');
-        setSyncMessage(friendly);
       }
     };
 
     void bootstrapAuth();
 
-    const { data: listener } = client.auth.onAuthStateChange((_event, session) => {
-      void handleSessionUser(session?.user);
+    if (!supabase) {
+      return () => {
+        alive = false;
+      };
+    }
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      void handleSessionUser(mapSupabaseUser(session?.user));
     });
     return () => {
       alive = false;
@@ -879,95 +861,188 @@ export default function App() {
     [planDevotionals],
   );
 
-  // Derive 8-state visual CloudSyncVisualState (RF02)
+  // Derive 9-state visual CloudSyncVisualState (RF02 / v4.5 — sem falso positivo de sincronizado!)
   const syncVisualState: CloudSyncVisualState = useMemo(() => {
     if (!cloudConfigured) return 'unconfigured';
     if (!authUser) return 'local';
     if (syncStatusOverride === 'syncing') return 'syncing';
-    if (syncStatusOverride === 'error') return 'error';
     if (!isOnline) return 'offline';
+    if (syncStatusOverride === 'error') return 'error';
+    if (syncStatusOverride === 'partial') return 'partial';
+    if ((outboxAudit?.erroredCount ?? 0) > 0 && pendingOutboxCount > 0) return 'partial';
     if (pendingOutboxCount > 0) return 'pending';
     if (syncStatusOverride === 'synced' || prefs.lastSyncedAt) return 'synced';
     return 'connected';
-  }, [authUser, isOnline, pendingOutboxCount, prefs.lastSyncedAt, syncStatusOverride]);
+  }, [authUser, isOnline, outboxAudit?.erroredCount, pendingOutboxCount, prefs.lastSyncedAt, syncStatusOverride]);
 
-  // Cloud sync execution (RF02)
-  const performSync = useCallback(async () => {
-    if (!authUser || !supabase) {
-      setSyncDialogOpen(true);
-      return;
-    }
-    if (!isOnline) {
-      setSyncMessage('Sem conexão com a internet. Suas alterações estão salvas na fila offline.');
-      return;
-    }
-    setSyncBusy(true);
-    setSyncStatusOverride('syncing');
-    setSyncMessage('Sincronizando planos, disciplinas, biblioteca e progresso com a nuvem…');
-    try {
-      const result = await syncProgress(
-        authUser.id,
-        {
-          displayName: prefs.displayName,
-          activePlanId: prefs.activePlanId,
-          autoSync: prefs.autoSync,
-          allowPrivateNotesSync: prefs.allowPrivateNotesSync,
-          allowJournalSync: prefs.allowJournalSync,
-          updatedAt: prefs.updatedAt,
-        },
-        authUser,
-      );
-      await updatePrefs({
-        ...(result.profilePatch ?? {}),
-        lastSyncedAt: new Date().toISOString(),
-      });
-      await refreshAllData();
-      setSyncStatusOverride('synced');
-      setSyncMessage(
-        `Sincronização concluída: ${result.pushed} enviado(s) e ${result.pulled} recebido(s).`,
-      );
-      setToast('Dados sincronizados com a nuvem.');
-    } catch (e) {
-      setSyncStatusOverride('error');
-      setSyncMessage(e instanceof Error ? e.message : 'Não foi possível sincronizar agora.');
-    } finally {
-      setSyncBusy(false);
-    }
-  }, [
+  const latestSyncDepsRef = useRef({
     authUser,
     isOnline,
-    prefs.activePlanId,
-    prefs.allowJournalSync,
-    prefs.allowPrivateNotesSync,
-    prefs.autoSync,
-    prefs.displayName,
-    prefs.updatedAt,
+    prefs,
     refreshAllData,
     updatePrefs,
-  ]);
+  });
+  latestSyncDepsRef.current = { authUser, isOnline, prefs, refreshAllData, updatePrefs };
 
-  // Automatic initial pull/push when a Google session becomes active and no guest migration choice is pending
+  // Instancia único SyncCoordinator com mutex single-flight, backoff exato, epoch de conta e BroadcastChannel
   useEffect(() => {
-    if (!authUser || !supabase || !isOnline || !prefsHydrated || syncBusy || guestMigration) return;
+    const coordinator = new SyncCoordinator<SyncCoordinatorRunOutcome>(
+      async ({ userId, resetBackoff, isCancelled }) => {
+        const { authUser: activeUser, isOnline: onlineNow, prefs: curPrefs, refreshAllData: reload, updatePrefs: patchPrefs } =
+          latestSyncDepsRef.current;
+
+        if (!activeUser || activeUser.id !== userId || !supabase) {
+          return { status: 'cancelled', nextRetryAt: null };
+        }
+        if (!onlineNow) {
+          setSyncMessage('Sem conexão com a internet. Suas alterações estão salvas na fila offline.');
+          return { status: 'offline', nextRetryAt: null };
+        }
+
+        setSyncBusy(true);
+        setSyncStatusOverride('syncing');
+        setSyncMessage('Sincronizando planos, disciplinas, biblioteca e progresso com a nuvem…');
+
+        try {
+          const result = await syncProgress(
+            userId,
+            {
+              displayName: curPrefs.displayName,
+              activePlanId: curPrefs.activePlanId,
+              autoSync: curPrefs.autoSync,
+              allowPrivateNotesSync: curPrefs.allowPrivateNotesSync,
+              allowJournalSync: curPrefs.allowJournalSync,
+              updatedAt: curPrefs.updatedAt,
+            },
+            activeUser,
+            { resetBackoff, isCancelled },
+          );
+
+          if (isCancelled() || result.status === 'cancelled') {
+            return { status: 'cancelled', nextRetryAt: null };
+          }
+
+          setLastSyncReport(result);
+          setOutboxAudit(result.outboxAudit);
+          setPendingOutboxCount(result.pendingRemaining);
+
+          // SÓ atualiza `lastSyncedAt` quando 100% da sincronização foi concluída sem pendências ou erros!
+          if (result.completedFullSync) {
+            await patchPrefs({
+              ...(result.profilePatch ?? {}),
+              lastSyncedAt: result.completedAt,
+              lastSyncError: null,
+            });
+            await reload();
+            setSyncStatusOverride('synced');
+            setSyncMessage(
+              `Tudo atualizado: ${result.pushed} enviado(s), ${result.pulled} recebido(s).`,
+            );
+            setToast('Dados sincronizados com a nuvem.');
+          } else if (result.status === 'partial') {
+            if (result.profilePatch) {
+              await patchPrefs({
+                ...result.profilePatch,
+                lastSyncError: result.errors[0]?.message ?? null,
+              });
+            }
+            await reload();
+            setSyncStatusOverride('partial');
+            setSyncMessage(
+              `Sincronização parcial: ${result.pushed} enviado(s), ${result.pulled} recebido(s), ${result.pendingRemaining} pendente(s) e ${result.failedCount} erro(s).`,
+            );
+          } else {
+            await patchPrefs({
+              lastSyncError: result.errors[0]?.message ?? 'Falha na sincronização com a nuvem.',
+            });
+            await reload();
+            setSyncStatusOverride('error');
+            setSyncMessage(
+              result.errors[0]?.message || 'Não foi possível concluir a sincronização agora.',
+            );
+          }
+
+          return {
+            status: result.status,
+            nextRetryAt: result.earliestNextRetryAt,
+          };
+        } catch (e) {
+          if (isCancelled()) {
+            return { status: 'cancelled', nextRetryAt: null };
+          }
+          const msg = e instanceof Error ? e.message : 'Não foi possível sincronizar agora.';
+          setSyncStatusOverride('error');
+          setSyncMessage(msg);
+          return { status: 'error', nextRetryAt: null };
+        } finally {
+          if (!isCancelled()) {
+            setSyncBusy(false);
+          }
+        }
+      },
+      {
+        debounceMs: 2000,
+        onCrossTabSynced: () => {
+          void latestSyncDepsRef.current.refreshAllData();
+        },
+      },
+    );
+
+    syncCoordinatorRef.current = coordinator;
+    return () => {
+      coordinator.dispose();
+      syncCoordinatorRef.current = null;
+    };
+  }, []);
+
+  // Sincroniza usuário ativo no coordinator (cancela execuções antigas imediatamente ao sair ou trocar conta)
+  useEffect(() => {
+    syncCoordinatorRef.current?.setActiveUser(authUser?.id ?? null);
+  }, [authUser?.id]);
+
+  // Cloud sync execution (RF02 / v4.5 — single-flight via SyncCoordinator)
+  const performSync = useCallback(
+    async (options?: { resetBackoff?: boolean }) => {
+      if (!authUser || !supabase) {
+        setSyncDialogOpen(true);
+        return;
+      }
+      if (!isOnline) {
+        setSyncMessage('Sem conexão com a internet. Suas alterações estão salvas na fila offline.');
+        return;
+      }
+      syncCoordinatorRef.current?.setActiveUser(authUser.id);
+      await syncCoordinatorRef.current?.trigger(authUser.id, 'manual', {
+        resetBackoff: Boolean(options?.resetBackoff),
+      });
+    },
+    [authUser, isOnline],
+  );
+
+  // Automatic initial pull/push once per authenticated user when no guest migration choice is pending
+  useEffect(() => {
+    if (!authUser || !supabase || !isOnline || !prefsHydrated || guestMigration) return;
     if (initialSyncedUserRef.current === authUser.id) return;
     initialSyncedUserRef.current = authUser.id;
-    void performSync();
-  }, [authUser, isOnline, prefsHydrated, syncBusy, guestMigration, performSync]);
+    syncCoordinatorRef.current?.setActiveUser(authUser.id);
+    void syncCoordinatorRef.current?.trigger(authUser.id, 'initial_login');
+  }, [authUser, isOnline, prefsHydrated, guestMigration]);
 
-  // Auto-sync when regaining network connectivity
+  // Auto-sync ONLY on real offline -> online transition (eliminando o loop infinito de retry!)
   useEffect(() => {
-    if (isOnline && authUser && supabase && prefs.autoSync && pendingOutboxCount > 0 && !syncBusy) {
-      void performSync();
+    const wasOnline = prevOnlineRef.current;
+    prevOnlineRef.current = isOnline;
+    if (!wasOnline && isOnline && authUser && supabase && prefs.autoSync) {
+      syncCoordinatorRef.current?.setActiveUser(authUser.id);
+      void syncCoordinatorRef.current?.trigger(authUser.id, 'reconnect');
     }
-  }, [isOnline, authUser, prefs.autoSync, pendingOutboxCount, syncBusy, performSync]);
+  }, [isOnline, authUser, prefs.autoSync]);
 
   const scheduleAutoSync = useCallback(() => {
     if (!authUser || !supabase || !prefs.autoSync || !isOnline) return;
-    if (syncTimer.current !== null) window.clearTimeout(syncTimer.current);
-    syncTimer.current = window.setTimeout(() => {
-      void performSync();
-    }, 2000);
-  }, [authUser, prefs.autoSync, isOnline, performSync]);
+    syncCoordinatorRef.current?.setActiveUser(authUser.id);
+    syncCoordinatorRef.current?.scheduleMutationSync(authUser.id);
+  }, [authUser, prefs.autoSync, isOnline]);
 
   // Save plan-scoped progress record + enqueue Outbox
   const update = useCallback(
@@ -1283,7 +1358,7 @@ export default function App() {
 
   const handleUpdatePlan = useCallback(
     async (planId: string, patch: Partial<AcademicPlanRecord>) => {
-      const existing = await db.academicPlans.get(planId);
+      const existing = await db.academicPlans.get(scopedKey(scope, planId));
       if (!existing) return;
       const updated: AcademicPlanRecord = {
         ...existing,
@@ -1302,7 +1377,7 @@ export default function App() {
 
   const handleToggleArchivePlan = useCallback(
     async (planId: string) => {
-      const existing = await db.academicPlans.get(planId);
+      const existing = await db.academicPlans.get(scopedKey(scope, planId));
       if (!existing) return;
       const nextStatus = existing.status === 'archived' ? 'active' : 'archived';
       await handleUpdatePlan(planId, { status: nextStatus });
@@ -1310,13 +1385,13 @@ export default function App() {
         await updatePrefs({ activePlanId: OFFICIAL_PLAN_2027_ID });
       }
     },
-    [activePlan.id, handleUpdatePlan, updatePrefs],
+    [activePlan.id, scope, handleUpdatePlan, updatePrefs],
   );
 
   const handleDeletePlan = useCallback(
     async (planId: string) => {
       if (planId === OFFICIAL_PLAN_2027_ID) return;
-      const existing = await db.academicPlans.get(planId);
+      const existing = await db.academicPlans.get(scopedKey(scope, planId));
       if (!existing) return;
       const now = new Date().toISOString();
       await db.academicPlans.put({
@@ -1380,7 +1455,7 @@ export default function App() {
 
   const handleUpdateSubject = useCallback(
     async (subjectId: string, values: SubjectFormValues) => {
-      const existing = await db.subjects.get(subjectId);
+      const existing = await db.subjects.get(scopedKey(scope, subjectId));
       if (!existing) return;
       await db.subjects.put({
         ...existing,
@@ -1425,7 +1500,7 @@ export default function App() {
 
   const handleToggleArchiveSubject = useCallback(
     async (subjectId: string) => {
-      const existing = await db.subjects.get(subjectId);
+      const existing = await db.subjects.get(scopedKey(scope, subjectId));
       if (!existing) return;
       const nextStatus = existing.status === 'archived' ? 'active' : 'archived';
       await db.subjects.put({
@@ -1444,7 +1519,7 @@ export default function App() {
 
   const handleDeleteSubject = useCallback(
     async (subjectId: string) => {
-      const existing = await db.subjects.get(subjectId);
+      const existing = await db.subjects.get(scopedKey(scope, subjectId));
       if (!existing) return;
       const now = new Date().toISOString();
       await db.subjects.put({
@@ -1535,7 +1610,7 @@ export default function App() {
 
   const handleUnlinkBookFromSubject = useCallback(
     async (crossRefId: string) => {
-      const existing = await db.subjectBooks.get(crossRefId);
+      const existing = await db.subjectBooks.get(scopedKey(scope, crossRefId));
       if (!existing) return;
       const now = new Date().toISOString();
       await db.subjectBooks.put({
@@ -1554,7 +1629,7 @@ export default function App() {
 
   const handleUpdateReadingPlan = useCallback(
     async (crossRefId: string, values: ReadingPlanFormValues) => {
-      const existing = await db.subjectBooks.get(crossRefId);
+      const existing = await db.subjectBooks.get(scopedKey(scope, crossRefId));
       if (!existing) return;
       await db.subjectBooks.put({
         ...existing,
@@ -1671,7 +1746,7 @@ export default function App() {
       const now = new Date().toISOString();
       const existing = book.isOfficial
         ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
-        : await db.customBooks.get(book.id);
+        : await db.customBooks.get(scopedKey(scope, book.id));
 
       const recordId = existing?.id ?? (book.isOfficial ? `ov-${scope}-${book.id}` : book.id);
       const updated: BookRecord = {
@@ -1740,7 +1815,7 @@ export default function App() {
       const now = new Date().toISOString();
       const existing = book.isOfficial
         ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
-        : await db.customBooks.get(book.id);
+        : await db.customBooks.get(scopedKey(scope, book.id));
       const recordId = existing?.id ?? (book.isOfficial ? `ov-${scope}-${book.id}` : book.id);
 
       const historyEntry = {
@@ -1829,7 +1904,7 @@ export default function App() {
       }
       const existingCustom = book.isOfficial
         ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
-        : await db.customBooks.get(book.id);
+        : await db.customBooks.get(scopedKey(scope, book.id));
       if (existingCustom) {
         await db.customBooks.put({
           ...existingCustom,
@@ -1851,7 +1926,7 @@ export default function App() {
       const now = new Date().toISOString();
       const existing = book.isOfficial
         ? customBooks.find(b => b.origin === 'official_override' && b.officialBookId === book.id)
-        : await db.customBooks.get(book.id);
+        : await db.customBooks.get(scopedKey(scope, book.id));
       const recordId = existing?.id ?? (book.isOfficial ? `ov-${scope}-${book.id}` : book.id);
       await db.customBooks.put({
         id: recordId,
@@ -1896,7 +1971,7 @@ export default function App() {
 
   const handleDeleteCustomBook = useCallback(
     async (bookId: string) => {
-      const existing = await db.customBooks.get(bookId);
+      const existing = await db.customBooks.get(scopedKey(scope, bookId));
       if (!existing || existing.origin !== 'custom') return;
       const now = new Date().toISOString();
       await db.customBooks.put({
@@ -2007,7 +2082,7 @@ export default function App() {
 
   const handleUpdateCustomLesson = useCallback(
     async (lessonId: string, values: CustomLessonFormValues) => {
-      const existing = await db.customLessons.get(lessonId);
+      const existing = await db.customLessons.get(scopedKey(scope, lessonId));
       if (!existing) return;
       const subj = allSubjects.find(s => s.id === values.subjectId);
       await db.customLessons.put({
@@ -2061,7 +2136,7 @@ export default function App() {
 
   const handleArchiveCustomLesson = useCallback(
     async (lessonId: string) => {
-      const existing = await db.customLessons.get(lessonId);
+      const existing = await db.customLessons.get(scopedKey(scope, lessonId));
       if (!existing) return;
       await db.customLessons.put({
         ...existing,
@@ -2884,7 +2959,7 @@ export default function App() {
                 scheduleAutoSync();
               }}
               onDelete={async id => {
-                await db.flashcards.delete(id);
+                await db.flashcards.delete(scopedKey(scope, id));
                 await enqueueSyncOutbox(scope, 'flashcard', id, 'delete', activePlan.id);
                 await refreshAllData();
                 setToast('Flashcard excluído.');
@@ -2958,7 +3033,7 @@ export default function App() {
                 scheduleAutoSync();
               }}
               onDeleteNote={async id => {
-                await db.notes.delete(id);
+                await db.notes.delete(scopedKey(scope, id));
                 await enqueueSyncOutbox(scope, 'note', id, 'delete', activePlan.id);
                 await refreshAllData();
                 setToast('Anotação excluída.');
@@ -3005,7 +3080,7 @@ export default function App() {
                 scheduleAutoSync();
               }}
               onDeleteEntry={async id => {
-                await db.journal.delete(id);
+                await db.journal.delete(scopedKey(scope, id));
                 await enqueueSyncOutbox(scope, 'devotional_journal', id, 'delete', activePlan.id);
                 await refreshAllData();
                 setToast('Registro removido.');
@@ -3020,7 +3095,7 @@ export default function App() {
               highlights={highlights}
               onRemoveFavorite={f => void toggleFavorite(f)}
               onRemoveHighlight={async id => {
-                await db.highlights.delete(id);
+                await db.highlights.delete(scopedKey(scope, id));
                 await refreshAllData();
                 setToast('Destaque removido.');
               }}
@@ -3081,13 +3156,18 @@ export default function App() {
               syncState={syncVisualState}
               syncMessage={syncMessage}
               pendingOutboxCount={pendingOutboxCount}
+              lastSyncReport={lastSyncReport}
+              outboxAudit={outboxAudit}
               busy={syncBusy || authLoading}
               prefs={prefs}
               onSignInGoogle={() => void handleSignInGoogle(false)}
               onSwitchGoogleAccount={() => void handleSignInGoogle(true)}
               onSignOutGoogle={() => void handleSignOutGoogle()}
               onOpenSyncDialog={() => setSyncDialogOpen(true)}
-              performSync={performSync}
+              performSync={() => performSync({ resetBackoff: false })}
+              onRetrySync={() => performSync({ resetBackoff: true })}
+              onExportBackup={() => void exportBackupJson()}
+              onRestoreBackup={file => void restoreBackupJson(file)}
               deleteAccount={deleteAccount}
               onSavePrefs={async patch => {
                 await updatePrefs(patch);
@@ -3165,7 +3245,7 @@ export default function App() {
         }}
       />
 
-      {/* RF02: Interactive Cloud Sync & Google Auth Dialog */}
+      {/* RF02 / v4.5: Central de Sincronização & Conta Google */}
       <TheologySyncDialog
         open={syncDialogOpen}
         onClose={() => setSyncDialogOpen(false)}
@@ -3176,13 +3256,19 @@ export default function App() {
         pendingCount={pendingOutboxCount}
         lastSyncedAt={prefs.lastSyncedAt}
         syncError={syncVisualState === 'error' ? syncMessage : ''}
+        syncMessage={syncMessage}
+        lastSyncReport={lastSyncReport}
+        outboxAudit={outboxAudit}
         prefs={prefs}
         authLoading={authLoading}
         guestMigration={guestMigration}
         onSignInGoogle={() => void handleSignInGoogle(false)}
         onSwitchAccount={() => void handleSignInGoogle(true)}
         onSignOut={() => void handleSignOutGoogle()}
-        onSyncNow={() => void performSync()}
+        onSyncNow={() => void performSync({ resetBackoff: false })}
+        onRetryNow={() => void performSync({ resetBackoff: true })}
+        onExportBackup={() => void exportBackupJson()}
+        onRestoreBackup={file => void restoreBackupJson(file)}
         onMigrateGuest={strategy => void handleMigrateGuest(strategy)}
         onUpdatePrefs={patch => void updatePrefs(patch)}
       />
@@ -3341,7 +3427,7 @@ export default function App() {
           setToast('Destaque salvo.');
         }}
         onRemoveHighlight={async id => {
-          await db.highlights.delete(id);
+          await db.highlights.delete(scopedKey(scope, id));
           await refreshAllData();
           setToast('Destaque removido.');
         }}

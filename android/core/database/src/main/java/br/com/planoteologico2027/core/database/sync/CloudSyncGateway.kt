@@ -41,6 +41,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -316,6 +318,8 @@ class SupabaseCloudSyncGateway @Inject constructor(
         encodeDefaults = true
     }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val syncMutex = Mutex()
+    private val pullPageSize = 500
 
     private val _syncState = MutableStateFlow<CloudSyncState>(CloudSyncState.NotConfigured)
     override val syncState: Flow<CloudSyncState> = _syncState.asStateFlow()
@@ -520,98 +524,143 @@ class SupabaseCloudSyncGateway @Inject constructor(
     }
 
     override suspend fun syncNow(): Result<Unit> = withContext(Dispatchers.IO) {
-        runSuspendCatching {
-            val (baseUrl, anonKey) = requireValidConfig()
-            val activeSession = ensureFreshSession(baseUrl, anonKey)
-                ?: throw IllegalStateException("Nenhuma sessão autenticada. Entre com sua conta Google para sincronizar.")
-
-            _syncState.value = CloudSyncState.Syncing
-            val prefs = preferencesDataStore.preferences.first()
-            val now = System.currentTimeMillis()
-            val nowIso = Instant.ofEpochMilli(now).toString()
-
-            // 0. Sync 8ª tabela: public.user_profiles (on_conflict=user_id)
+        syncMutex.withLock {
             runSuspendCatching {
-                val profileRow = RemoteUserProfileRow(
-                    userId = activeSession.userId,
-                    displayName = prefs.onboardingProfile.displayName.ifBlank { activeSession.displayName },
-                    googleEmail = activeSession.email,
-                    googleName = activeSession.displayName,
-                    avatarUrl = activeSession.avatarUrl.orEmpty(),
-                    activePlanId = OFFICIAL_PLAN_2027_ID,
-                    autoSync = true,
-                    allowPrivateNotesSync = prefs.syncPrivacy.allowPrivateNotesSync,
-                    allowJournalSync = prefs.syncPrivacy.allowDevotionalJournalSync,
-                    version = 1,
-                    updatedAt = nowIso
-                )
-                postUpsert(
-                    "$baseUrl/rest/v1/user_profiles?on_conflict=user_id",
-                    anonKey,
-                    activeSession.accessToken,
-                    json.encodeToString(listOf(profileRow))
-                )
-            }
+                val (baseUrl, anonKey) = requireValidConfig()
+                val activeSession = ensureFreshSession(baseUrl, anonKey)
+                    ?: throw IllegalStateException("Nenhuma sessão autenticada. Entre com sua conta Google para sincronizar.")
 
-            val eligible = userProgressDao.getEligibleSyncItems(now)
-            val orderedEligible = eligible.sortedBy { outboxDependencyOrder(it.entityType) }
-            val ensuredPlanIds = mutableSetOf<String>()
+                _syncState.value = CloudSyncState.Syncing
+                val prefs = preferencesDataStore.preferences.first()
+                val now = System.currentTimeMillis()
+                val nowIso = Instant.ofEpochMilli(now).toString()
 
-            var pushed = 0
-            for (item in orderedEligible) {
-                if (!TimestampConflictResolver.isAllowedToSync(item.entityType, item.isPrivateContent, prefs.syncPrivacy)) {
-                    continue
-                }
-                val pushSuccess = pushOutboxItem(baseUrl, anonKey, activeSession, item, ensuredPlanIds)
-                if (pushSuccess) {
-                    userProgressDao.markSynced(item.entityKey, System.currentTimeMillis())
-                    pushed++
-                } else {
-                    val nextRetry = TimestampConflictResolver.computeNextRetryMillis(now, item.retryCount)
-                    userProgressDao.markSyncRetry(item.entityKey, item.retryCount + 1, nextRetry)
-                }
-            }
-
-            // 1. Pull incremental de user_progress (aulas, devocionais, entregas, notas, sessões, flashcards, reagendamentos, diário)
-            val cursor = sessionStore.loadLastSyncCursor()
-            val pullUrl = buildString {
-                append("$baseUrl/rest/v1/user_progress?select=user_id,entity_type,entity_id,payload,version,deleted_at,updated_at")
-                append("&user_id=eq.${URLEncoder.encode(activeSession.userId, "UTF-8")}")
-                if (!cursor.isNullOrBlank()) {
-                    append("&updated_at=gt.${URLEncoder.encode(cursor, "UTF-8")}")
-                }
-                append("&order=updated_at.asc")
-            }
-
-            var pulled = 0
-            var latestCursor = cursor
-            executeGetJson(pullUrl, anonKey, activeSession.accessToken).let { respBody ->
-                val rows = json.decodeFromString<List<RemoteUserProgressRow>>(respBody)
-                for (row in rows) {
-                    if (applyRemoteRow(row, activeSession.userId)) {
-                        pulled++
+                // 0. Sync 8ª tabela: public.user_profiles (on_conflict=user_id)
+                var profileWarning: String? = null
+                runSuspendCatching {
+                    val profileRow = RemoteUserProfileRow(
+                        userId = activeSession.userId,
+                        displayName = prefs.onboardingProfile.displayName.ifBlank { activeSession.displayName },
+                        googleEmail = activeSession.email,
+                        googleName = activeSession.displayName,
+                        avatarUrl = activeSession.avatarUrl.orEmpty(),
+                        activePlanId = OFFICIAL_PLAN_2027_ID,
+                        autoSync = true,
+                        allowPrivateNotesSync = prefs.syncPrivacy.allowPrivateNotesSync,
+                        allowJournalSync = prefs.syncPrivacy.allowDevotionalJournalSync,
+                        version = 1,
+                        updatedAt = nowIso
+                    )
+                    val ok = postUpsert(
+                        "$baseUrl/rest/v1/user_profiles?on_conflict=user_id",
+                        anonKey,
+                        activeSession.accessToken,
+                        json.encodeToString(listOf(profileRow))
+                    )
+                    if (!ok) {
+                        profileWarning = "Falha ao atualizar perfil remoto."
                     }
-                    latestCursor = maxIsoTimestamp(latestCursor, row.updatedAt)
+                }.onFailure { err ->
+                    profileWarning = err.message ?: "Falha ao atualizar perfil remoto."
                 }
-            }
 
-            // 2. Pull sincronizado das 6 tabelas normalizadas v3 (Web <-> Android parity)
-            pulled += pullDynamicTables(baseUrl, anonKey, activeSession, cursor) { ts ->
-                latestCursor = maxIsoTimestamp(latestCursor, ts)
-            }
+                val eligible = userProgressDao.getEligibleSyncItems(now)
+                val orderedEligible = eligible.sortedBy { outboxDependencyOrder(it.entityType) }
+                val ensuredPlanIds = mutableSetOf<String>()
 
-            if (!latestCursor.isNullOrBlank()) {
-                sessionStore.saveLastSyncCursor(latestCursor)
-            }
-            _syncState.value = CloudSyncState.Synced(
-                userEmail = activeSession.email,
-                pulled = pulled,
-                pushed = pushed,
-                syncedAtEpochMillis = System.currentTimeMillis()
-            )
-        }.onFailure { err ->
-            if (_syncState.value is CloudSyncState.Syncing) {
-                _syncState.value = CloudSyncState.Error(err.message ?: "Falha de sincronização em nuvem.")
+                var pushed = 0
+                var failedCount = if (profileWarning != null) 1 else 0
+                var privateLocalOnlyCount = 0
+                for (item in orderedEligible) {
+                    if (!TimestampConflictResolver.isAllowedToSync(item.entityType, item.isPrivateContent, prefs.syncPrivacy)) {
+                        privateLocalOnlyCount++
+                        continue
+                    }
+                    val pushSuccess = pushOutboxItem(baseUrl, anonKey, activeSession, item, ensuredPlanIds)
+                    if (pushSuccess) {
+                        userProgressDao.markSyncedIfUnchanged(
+                            entityKey = item.entityKey,
+                            expectedVersion = item.recordVersion,
+                            expectedUpdatedAt = item.updatedAtEpochMillis,
+                            syncedAt = System.currentTimeMillis()
+                        )
+                        pushed++
+                    } else {
+                        failedCount++
+                        val nextRetry = TimestampConflictResolver.computeNextRetryMillis(now, item.retryCount)
+                        userProgressDao.markSyncRetry(item.entityKey, item.retryCount + 1, nextRetry)
+                    }
+                }
+
+                // 1. Pull incremental paginado de user_progress (500 registros/página)
+                val cursor = sessionStore.loadLastSyncCursor()
+                val pullBaseUrl = buildString {
+                    append("$baseUrl/rest/v1/user_progress?select=user_id,entity_type,entity_id,payload,version,deleted_at,updated_at")
+                    append("&user_id=eq.${URLEncoder.encode(activeSession.userId, "UTF-8")}")
+                    if (!cursor.isNullOrBlank()) {
+                        append("&updated_at=gt.${URLEncoder.encode(cursor, "UTF-8")}")
+                    }
+                    append("&order=updated_at.asc")
+                }
+
+                var pulled = 0
+                var pullErrorsCount = 0
+                var latestCursor = cursor
+                runSuspendCatching {
+                    val rows = executePaginatedGetJson<RemoteUserProgressRow>(pullBaseUrl, anonKey, activeSession.accessToken)
+                    for (row in rows) {
+                        if (applyRemoteRow(row, activeSession.userId)) {
+                            pulled++
+                        }
+                        latestCursor = maxIsoTimestamp(latestCursor, row.updatedAt)
+                    }
+                }.onFailure {
+                    pullErrorsCount++
+                }
+
+                // 2. Pull paginado das 6 tabelas normalizadas v3 (Web <-> Android parity)
+                val (dynamicPulled, dynamicErrors) = pullDynamicTables(baseUrl, anonKey, activeSession, cursor) { ts ->
+                    latestCursor = maxIsoTimestamp(latestCursor, ts)
+                }
+                pulled += dynamicPulled
+                pullErrorsCount += dynamicErrors
+
+                // Regra honesta 4.5: só avança o cursor quando nenhuma tabela de pull falhou
+                if (pullErrorsCount == 0 && !latestCursor.isNullOrBlank()) {
+                    sessionStore.saveLastSyncCursor(latestCursor)
+                }
+
+                val totalPendingAfter = userProgressDao.countPendingSyncItems()
+                val syncablePendingAfter = (totalPendingAfter - privateLocalOnlyCount).coerceAtLeast(0)
+                val totalErrors = failedCount + pullErrorsCount
+
+                _syncState.value = when {
+                    totalErrors == 0 && syncablePendingAfter == 0 -> CloudSyncState.Synced(
+                        userEmail = activeSession.email,
+                        pulled = pulled,
+                        pushed = pushed,
+                        syncedAtEpochMillis = System.currentTimeMillis()
+                    )
+                    pushed > 0 || pulled > 0 || (totalErrors == 0 && syncablePendingAfter > 0) -> CloudSyncState.Partial(
+                        userEmail = activeSession.email,
+                        pulled = pulled,
+                        pushed = pushed,
+                        pendingCount = syncablePendingAfter,
+                        failedCount = totalErrors,
+                        message = if (totalErrors > 0) {
+                            "Sincronização parcial: $totalErrors erro(s) e $syncablePendingAfter item(ns) pendente(s)."
+                        } else {
+                            "Sincronização parcial: $syncablePendingAfter item(ns) aguardando próxima janela de envio."
+                        }
+                    )
+                    else -> CloudSyncState.Error(
+                        profileWarning ?: "Não foi possível sincronizar os $syncablePendingAfter item(ns) pendentes ($totalErrors erro(s))."
+                    )
+                }
+            }.onFailure { err ->
+                if (_syncState.value is CloudSyncState.Syncing) {
+                    _syncState.value = CloudSyncState.Error(err.message ?: "Falha de sincronização em nuvem.")
+                }
             }
         }
     }
@@ -656,7 +705,15 @@ class SupabaseCloudSyncGateway @Inject constructor(
             deletedAt = local?.deletedAtEpochMillis?.let { Instant.ofEpochMilli(it).toString() },
             updatedAt = Instant.ofEpochMilli(local?.updatedAtEpochMillis ?: System.currentTimeMillis()).toString()
         )
-        if (postUpsert("$baseUrl/rest/v1/academic_plans?on_conflict=user_id,id", anonKey, session.accessToken, json.encodeToString(listOf(row)))) {
+        if (
+            postUpsert(
+                url = "$baseUrl/rest/v1/academic_plans?on_conflict=user_id,id",
+                anonKey = anonKey,
+                accessToken = session.accessToken,
+                body = json.encodeToString(listOf(row)),
+                ignoreDuplicates = true
+            )
+        ) {
             ensuredPlanIds.add(planId)
         }
     }
@@ -850,15 +907,16 @@ class SupabaseCloudSyncGateway @Inject constructor(
         session: CloudAuthSession,
         cursor: String?,
         onTimestamp: (String) -> Unit
-    ): Int {
+    ): Pair<Int, Int> {
         var applied = 0
+        var errors = 0
         val encodedUser = URLEncoder.encode(session.userId, "UTF-8")
         val cursorFilter = if (!cursor.isNullOrBlank()) "&updated_at=gt.${URLEncoder.encode(cursor, "UTF-8")}" else ""
 
-        // 1. academic_plans
+        // 1. academic_plans (paginado)
         runSuspendCatching {
             val url = "$baseUrl/rest/v1/academic_plans?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
-            val rows = json.decodeFromString<List<RemoteAcademicPlanRow>>(executeGetJson(url, anonKey, session.accessToken))
+            val rows = executePaginatedGetJson<RemoteAcademicPlanRow>(url, anonKey, session.accessToken)
             for (row in rows) {
                 if (row.userId != session.userId) continue
                 onTimestamp(row.updatedAt)
@@ -890,12 +948,12 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 )
                 applied++
             }
-        }
+        }.onFailure { errors++ }
 
-        // 2. subjects
+        // 2. subjects (paginado)
         runSuspendCatching {
             val url = "$baseUrl/rest/v1/subjects?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
-            val rows = json.decodeFromString<List<RemoteSubjectRow>>(executeGetJson(url, anonKey, session.accessToken))
+            val rows = executePaginatedGetJson<RemoteSubjectRow>(url, anonKey, session.accessToken)
             for (row in rows) {
                 if (row.userId != session.userId) continue
                 onTimestamp(row.updatedAt)
@@ -927,12 +985,12 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 )
                 applied++
             }
-        }
+        }.onFailure { errors++ }
 
-        // 3. books
+        // 3. books (paginado)
         runSuspendCatching {
             val url = "$baseUrl/rest/v1/books?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
-            val rows = json.decodeFromString<List<RemoteBookRow>>(executeGetJson(url, anonKey, session.accessToken))
+            val rows = executePaginatedGetJson<RemoteBookRow>(url, anonKey, session.accessToken)
             for (row in rows) {
                 if (row.userId != session.userId) continue
                 onTimestamp(row.updatedAt)
@@ -975,12 +1033,12 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 )
                 applied++
             }
-        }
+        }.onFailure { errors++ }
 
-        // 4. subject_books
+        // 4. subject_books (paginado)
         runSuspendCatching {
             val url = "$baseUrl/rest/v1/subject_books?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
-            val rows = json.decodeFromString<List<RemoteSubjectBookRow>>(executeGetJson(url, anonKey, session.accessToken))
+            val rows = executePaginatedGetJson<RemoteSubjectBookRow>(url, anonKey, session.accessToken)
             for (row in rows) {
                 if (row.userId != session.userId) continue
                 onTimestamp(row.updatedAt)
@@ -1015,12 +1073,12 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 )
                 applied++
             }
-        }
+        }.onFailure { errors++ }
 
-        // 5. custom_lessons
+        // 5. custom_lessons (paginado)
         runSuspendCatching {
             val url = "$baseUrl/rest/v1/custom_lessons?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
-            val rows = json.decodeFromString<List<RemoteCustomLessonRow>>(executeGetJson(url, anonKey, session.accessToken))
+            val rows = executePaginatedGetJson<RemoteCustomLessonRow>(url, anonKey, session.accessToken)
             for (row in rows) {
                 if (row.userId != session.userId) continue
                 onTimestamp(row.updatedAt)
@@ -1052,12 +1110,12 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 )
                 applied++
             }
-        }
+        }.onFailure { errors++ }
 
-        // 6. custom_assignments
+        // 6. custom_assignments (paginado)
         runSuspendCatching {
             val url = "$baseUrl/rest/v1/custom_assignments?select=*&user_id=eq.$encodedUser$cursorFilter&order=updated_at.asc"
-            val rows = json.decodeFromString<List<RemoteCustomAssignmentRow>>(executeGetJson(url, anonKey, session.accessToken))
+            val rows = executePaginatedGetJson<RemoteCustomAssignmentRow>(url, anonKey, session.accessToken)
             for (row in rows) {
                 if (row.userId != session.userId) continue
                 onTimestamp(row.updatedAt)
@@ -1088,18 +1146,29 @@ class SupabaseCloudSyncGateway @Inject constructor(
                 )
                 applied++
             }
-        }
+        }.onFailure { errors++ }
 
-        return applied
+        return applied to errors
     }
 
-    private fun postUpsert(url: String, anonKey: String, accessToken: String, body: String): Boolean {
+    private fun postUpsert(
+        url: String,
+        anonKey: String,
+        accessToken: String,
+        body: String,
+        ignoreDuplicates: Boolean = false
+    ): Boolean {
+        val preferHeader = if (ignoreDuplicates) {
+            "resolution=ignore-duplicates,return=minimal"
+        } else {
+            "resolution=merge-duplicates,return=minimal"
+        }
         val request = Request.Builder()
             .url(url)
             .addHeader("apikey", anonKey)
             .addHeader("Authorization", "Bearer $accessToken")
             .addHeader("Content-Type", "application/json")
-            .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
+            .addHeader("Prefer", preferHeader)
             .post(body.toRequestBody(jsonMediaType))
             .build()
         return runSuspendCatching {
@@ -1107,18 +1176,44 @@ class SupabaseCloudSyncGateway @Inject constructor(
         }.getOrDefault(false)
     }
 
-    private fun executeGetJson(url: String, anonKey: String, accessToken: String): String {
-        val request = Request.Builder()
+    private inline fun <reified T> executePaginatedGetJson(
+        url: String,
+        anonKey: String,
+        accessToken: String
+    ): List<T> {
+        val all = mutableListOf<T>()
+        var offset = 0
+        while (true) {
+            val end = offset + pullPageSize - 1
+            val respBody = executeGetJson(url, anonKey, accessToken, rangeHeader = "$offset-$end")
+            val page = json.decodeFromString<List<T>>(respBody)
+            all.addAll(page)
+            if (page.size < pullPageSize) break
+            offset += pullPageSize
+        }
+        return all
+    }
+
+    private fun executeGetJson(
+        url: String,
+        anonKey: String,
+        accessToken: String,
+        rangeHeader: String? = null
+    ): String {
+        val builder = Request.Builder()
             .url(url)
             .addHeader("apikey", anonKey)
             .addHeader("Authorization", "Bearer $accessToken")
             .get()
-            .build()
+        if (!rangeHeader.isNullOrBlank()) {
+            builder.addHeader("Range-Unit", "items")
+            builder.addHeader("Range", rangeHeader)
+        }
+        val request = builder.build()
         return httpClient.newCall(request).execute().use { response ->
             val respBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val msg = extractErrorMessage(respBody, "Erro ao baixar registros remotos (${response.code}).")
-                _syncState.value = CloudSyncState.Error(msg)
                 throw IllegalStateException(msg)
             }
             respBody

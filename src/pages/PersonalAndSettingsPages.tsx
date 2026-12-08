@@ -58,6 +58,7 @@ import type {
   AcademicPlanRecord,
   DevotionalJournalEntry,
   FavoriteItem,
+  OutboxAuditSummary,
   ProgressRecord,
   TextHighlight,
   TheologicalNote,
@@ -65,7 +66,12 @@ import type {
 } from '../lib/db';
 import type { UnifiedLessonItem } from '../lib/planEngine';
 import type { AnalyticsSnapshot } from '../lib/studyEngines';
-import { cloudConfigured, type AuthenticatedGoogleUser, type CloudSyncVisualState } from '../lib/supabase';
+import {
+  cloudConfigured,
+  type AuthenticatedGoogleUser,
+  type CloudSyncVisualState,
+  type SyncExecutionResult,
+} from '../lib/supabase';
 
 const MONTH_SHORT = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 
@@ -772,6 +778,8 @@ export function SyncSettingsPage({
   syncState,
   syncMessage,
   pendingOutboxCount,
+  lastSyncReport,
+  outboxAudit,
   busy,
   prefs,
   onSignInGoogle,
@@ -779,6 +787,9 @@ export function SyncSettingsPage({
   onSignOutGoogle,
   onOpenSyncDialog,
   performSync,
+  onRetrySync,
+  onExportBackup,
+  onRestoreBackup,
   deleteAccount,
   onSavePrefs,
 }: {
@@ -786,6 +797,8 @@ export function SyncSettingsPage({
   syncState: CloudSyncVisualState;
   syncMessage: string;
   pendingOutboxCount: number;
+  lastSyncReport?: SyncExecutionResult | null;
+  outboxAudit?: OutboxAuditSummary | null;
   busy: boolean;
   prefs: UserWebPreferences;
   onSignInGoogle: () => void;
@@ -793,9 +806,45 @@ export function SyncSettingsPage({
   onSignOutGoogle: () => void;
   onOpenSyncDialog: () => void;
   performSync: () => Promise<void>;
+  onRetrySync?: () => Promise<void>;
+  onExportBackup?: () => void;
+  onRestoreBackup?: (file?: File) => void;
   deleteAccount: () => Promise<void>;
   onSavePrefs: (patch: Partial<UserWebPreferences>) => Promise<void>;
 }) {
+  const badgeTone =
+    syncState === 'synced'
+      ? 'success'
+      : syncState === 'partial' || syncState === 'pending' || syncState === 'offline' || syncState === 'unconfigured'
+        ? 'warning'
+        : syncState === 'error'
+          ? 'error'
+          : authUser
+            ? 'info'
+            : 'neutral';
+
+  const badgeLabel =
+    syncState === 'synced'
+      ? 'Tudo atualizado'
+      : syncState === 'partial'
+        ? 'Sincronização parcial'
+        : syncState === 'syncing'
+          ? 'Sincronizando…'
+          : syncState === 'pending'
+            ? `${pendingOutboxCount} pendente(s)`
+            : syncState === 'error'
+              ? 'Erro de sincronização'
+              : syncState === 'offline'
+                ? 'Sem internet'
+                : authUser
+                  ? 'Conectado'
+                  : cloudConfigured
+                    ? 'Modo local'
+                    : 'Servidor pendente';
+
+  const erroredCount = Math.max(lastSyncReport?.failedCount ?? 0, outboxAudit?.erroredCount ?? 0);
+  const privateLocalCount = outboxAudit?.privateLocalOnlyCount ?? lastSyncReport?.privateLocalOnlyCount ?? 0;
+
   return (
     <div className="th-stack-lg">
       <TheologySectionHeader
@@ -804,7 +853,7 @@ export function SyncSettingsPage({
         description="O aplicativo funciona 100% offline. Conecte sua conta Google via Supabase Auth para sincronizar planos acadêmicos, disciplinas, biblioteca pessoal e progresso entre dispositivos."
         action={
           <TheologyButton size="sm" icon={<Cloud size={15} />} onClick={onOpenSyncDialog}>
-            Abrir painel de sincronização
+            Central de sincronização
           </TheologyButton>
         }
       />
@@ -831,36 +880,87 @@ export function SyncSettingsPage({
               )}
               <h3 className="t-headline-sm">Fila Outbox e Nuvem</h3>
             </div>
-            <TheologyBadge tone={authUser ? 'success' : cloudConfigured ? 'neutral' : 'warning'}>
-              {authUser ? 'Conectado' : cloudConfigured ? 'Modo local' : 'Servidor pendente'}
-            </TheologyBadge>
+            <TheologyBadge tone={badgeTone}>{badgeLabel}</TheologyBadge>
           </div>
 
           <div className="th-stack-sm">
             <div className="th-between">
-              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Alterações pendentes na fila Outbox</span>
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Alterações pendentes elegíveis</span>
               <strong className="t-title-sm tabular-nums">{pendingOutboxCount}</strong>
             </div>
             <div className="th-between">
-              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Última sincronização</span>
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Última sincronização completa</span>
               <strong className="t-body-sm tabular-nums">
-                {prefs.lastSyncedAt ? new Date(prefs.lastSyncedAt).toLocaleString('pt-BR') : 'Nunca sincronizado'}
+                {prefs.lastSyncedAt ? new Date(prefs.lastSyncedAt).toLocaleString('pt-BR') : 'Nenhuma ainda'}
               </strong>
             </div>
+            <div className="th-between">
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Privados apenas no dispositivo</span>
+              <strong className="t-body-sm tabular-nums">{privateLocalCount}</strong>
+            </div>
+            {erroredCount > 0 && (
+              <div className="th-between">
+                <span className="t-body-sm" style={{ color: 'var(--ds-error)' }}>Itens com erro</span>
+                <strong className="t-body-sm tabular-nums" style={{ color: 'var(--ds-error)' }}>
+                  {erroredCount}
+                </strong>
+              </div>
+            )}
 
             {authUser && (
               <>
                 <TheologyButton fullWidth loading={busy} icon={<RefreshCw size={15} />} onClick={() => void performSync()}>
                   Sincronizar agora
                 </TheologyButton>
+                {(syncState === 'partial' || syncState === 'error' || erroredCount > 0) && onRetrySync && (
+                  <TheologyOutlinedButton fullWidth disabled={busy} icon={<RefreshCw size={15} />} onClick={() => void onRetrySync()}>
+                    Tentar novamente agora
+                  </TheologyOutlinedButton>
+                )}
                 <TheologyButton fullWidth variant="danger" disabled={busy} icon={<X size={15} />} onClick={() => void deleteAccount()}>
                   Excluir conta e dados sincronizados
                 </TheologyButton>
               </>
             )}
 
+            {(onExportBackup || onRestoreBackup) && (
+              <div className="th-row-wrap" style={{ gap: 8, paddingTop: 4 }}>
+                {onExportBackup && (
+                  <TheologyOutlinedButton size="sm" icon={<Download size={14} />} onClick={onExportBackup}>
+                    Exportar backup
+                  </TheologyOutlinedButton>
+                )}
+                {onRestoreBackup && (
+                  <label className="th-btn th-btn-outlined th-btn-sm" style={{ cursor: 'pointer', gap: 6 }}>
+                    <Upload size={14} aria-hidden="true" />
+                    <span>Restaurar backup</span>
+                    <input
+                      type="file"
+                      accept="application/json,.json"
+                      style={{ display: 'none' }}
+                      onChange={e => {
+                        onRestoreBackup(e.target.files?.[0]);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+
             {syncMessage && (
-              <p className="t-body-sm" style={{ marginTop: 4, color: syncState === 'error' ? 'var(--ds-error)' : 'var(--ds-success)' }}>
+              <p
+                className="t-body-sm"
+                style={{
+                  marginTop: 4,
+                  color:
+                    syncState === 'error'
+                      ? 'var(--ds-error)'
+                      : syncState === 'partial'
+                        ? 'var(--ds-assessment)'
+                        : 'var(--ds-success)',
+                }}
+              >
                 {syncMessage}
               </p>
             )}

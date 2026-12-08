@@ -134,7 +134,7 @@ test('Web and Android sync contracts target identical composite PK on_conflict=u
 
   // Verify safe PWA cache versioning without deleting IndexedDB
   const viteConfig = fs.readFileSync(path.resolve('vite.config.ts'), 'utf8');
-  assert.ok(viteConfig.includes("cacheId: 'plano-teologico-v4-3-homolog'"), 'vite.config.ts must version Workbox cacheId');
+  assert.ok(viteConfig.includes("cacheId: 'plano-teologico-v4-5-sync'"), 'vite.config.ts must version Workbox cacheId to 4.5');
   assert.ok(viteConfig.includes('cleanupOutdatedCaches: true'), 'vite.config.ts must clean up outdated static caches');
   assert.ok(viteConfig.includes('navigateFallbackDenylist'), 'vite.config.ts must exclude auth/api routes from SW fallback');
 });
@@ -358,3 +358,205 @@ test('Upsert row builders bind authenticated user_id and isolate distinct accoun
   assert.ok(outboxDependencyRank('book') < outboxDependencyRank('subject_book'));
   assert.ok(outboxDependencyRank('subject_book') < outboxDependencyRank('custom_lesson'));
 });
+
+test('Plano 4.5: classifyOutboxItems separates 347 seed books, user personal items, private local-only, backoff, and errors', async () => {
+  const { classifyOutboxItems } = await import('./db');
+  const nowIso = '2026-12-07T14:00:00.000Z';
+  const futureIso = '2026-12-07T14:15:00.000Z';
+
+  const items = [
+    // 347 seed books imported from libraryImportSeed.json
+    ...Array.from({ length: 347 }, (_, idx) => ({
+      id: `user-1:book:seed-lib-${String(idx + 1).padStart(3, '0')}`,
+      scope: 'user-1',
+      entityType: 'book' as const,
+      entityId: `seed-lib-${String(idx + 1).padStart(3, '0')}`,
+      operation: 'upsert' as const,
+      payload: { source: 'library_import_seed', title: `Obra ${idx + 1}` },
+      version: 1,
+      updatedAt: nowIso,
+      deletedAt: null,
+      retryCount: 0,
+      nextRetryAt: null,
+      lastError: null,
+      isPrivateContent: false,
+      syncedAt: null,
+    })),
+    // 2 user personal edits (1 failed in backoff, 1 ready)
+    {
+      id: 'user-1:academic_plan:plan-2028',
+      scope: 'user-1',
+      entityType: 'academic_plan' as const,
+      entityId: 'plan-2028',
+      operation: 'upsert' as const,
+      payload: { title: 'Plano 2028' },
+      version: 2,
+      updatedAt: nowIso,
+      deletedAt: null,
+      retryCount: 2,
+      nextRetryAt: futureIso,
+      lastError: 'Erro transitório de rede',
+      isPrivateContent: false,
+      syncedAt: null,
+    },
+    {
+      id: 'user-1:lesson_progress:lesson-001',
+      scope: 'user-1',
+      entityType: 'lesson_progress' as const,
+      entityId: 'lesson-001',
+      operation: 'upsert' as const,
+      payload: { status: 'Concluída' },
+      version: 1,
+      updatedAt: nowIso,
+      deletedAt: null,
+      retryCount: 0,
+      nextRetryAt: null,
+      lastError: null,
+      isPrivateContent: false,
+      syncedAt: null,
+    },
+    // 1 private note blocked by privacy switch (should NOT count as syncable eligible!)
+    {
+      id: 'user-1:note:note-priv-1',
+      scope: 'user-1',
+      entityType: 'note' as const,
+      entityId: 'note-priv-1',
+      operation: 'upsert' as const,
+      payload: { title: 'Nota privada' },
+      version: 1,
+      updatedAt: nowIso,
+      deletedAt: null,
+      retryCount: 0,
+      nextRetryAt: null,
+      lastError: null,
+      isPrivateContent: true,
+      syncedAt: null,
+    },
+  ];
+
+  const audit = classifyOutboxItems(
+    items,
+    { allowPrivateNotesSync: false, allowJournalSync: false },
+    Date.parse(nowIso),
+  );
+
+  assert.equal(audit.totalUnsynced, 350);
+  assert.equal(audit.privateLocalOnlyCount, 1);
+  assert.equal(audit.seedImportedCount, 347);
+  assert.equal(audit.userPersonalCount, 3);
+  assert.equal(audit.eligibleNowCount, 348);
+  assert.equal(audit.awaitingRetryCount, 1);
+  assert.equal(audit.erroredCount, 1);
+  assert.equal(audit.earliestNextRetryAt, futureIso);
+  assert.equal(audit.byEntityType.book, 347);
+  assert.equal(audit.byEntityType.academic_plan, 1);
+  assert.equal(audit.byEntityType.lesson_progress, 1);
+});
+
+test('Plano 4.5: computeSyncExecutionStatus NEVER returns synced when errors or pending items remain', async () => {
+  const { computeSyncExecutionStatus, classifySyncErrorCategory } = await import('./supabase');
+
+  // Fully clean sync
+  assert.deepEqual(
+    computeSyncExecutionStatus({
+      pushed: 5,
+      pulled: 2,
+      pendingEligible: 0,
+      awaitingRetry: 0,
+      failedCount: 0,
+      pullErrorsCount: 0,
+    }),
+    { status: 'synced', completedFullSync: true },
+  );
+  // Partial push with some errors -> MUST be 'partial' and completedFullSync: false
+  assert.deepEqual(
+    computeSyncExecutionStatus({
+      pushed: 3,
+      pulled: 0,
+      pendingEligible: 0,
+      awaitingRetry: 2,
+      failedCount: 2,
+      pullErrorsCount: 0,
+    }),
+    { status: 'partial', completedFullSync: false },
+  );
+  // Items still pending in backoff with 0 errors this round -> 'partial'
+  assert.deepEqual(
+    computeSyncExecutionStatus({
+      pushed: 0,
+      pulled: 0,
+      pendingEligible: 0,
+      awaitingRetry: 4,
+      failedCount: 0,
+      pullErrorsCount: 0,
+    }),
+    { status: 'partial', completedFullSync: false },
+  );
+  // Total failure (0 pushed, 0 pulled, errors > 0) -> 'error'
+  assert.deepEqual(
+    computeSyncExecutionStatus({
+      pushed: 0,
+      pulled: 0,
+      pendingEligible: 0,
+      awaitingRetry: 3,
+      failedCount: 3,
+      pullErrorsCount: 0,
+    }),
+    { status: 'error', completedFullSync: false },
+  );
+
+  // Error classification
+  assert.equal(classifySyncErrorCategory({ code: '23503', message: 'violates foreign key constraint' }).category, 'dependency_fk');
+  assert.equal(classifySyncErrorCategory({ code: '42501', message: 'row-level security policy violation' }).category, 'rls_permission');
+  assert.equal(classifySyncErrorCategory({ code: 'PGRST301', message: 'JWT expired' }).category, 'auth_session');
+  assert.equal(classifySyncErrorCategory({ message: 'Failed to fetch' }).category, 'network');
+});
+
+test('Plano 4.5: verifies single-strategy OAuth PKCE, Dexie composite [scope+id] migration, SQL v5, and Android Mutex/Partial/MIGRATION_4_5', () => {
+  const dbTs = fs.readFileSync(path.resolve('src/lib/db.ts'), 'utf8');
+  const supabaseTs = fs.readFileSync(path.resolve('src/lib/supabase.ts'), 'utf8');
+  const supabaseCodeOnly = supabaseTs.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  const pgV5 = fs.readFileSync(path.resolve('supabase/migrations/202612070002_sync_v45_rls_and_entities.sql'), 'utf8');
+  const androidGateway = fs.readFileSync(
+    path.resolve('android/core/database/src/main/java/br/com/planoteologico2027/core/database/sync/CloudSyncGateway.kt'),
+    'utf8',
+  );
+  const androidModels = fs.readFileSync(
+    path.resolve('android/core/model/src/main/java/br/com/planoteologico2027/core/model/DomainModels.kt'),
+    'utf8',
+  );
+  const androidMigrations = fs.readFileSync(
+    path.resolve('android/core/database/src/main/java/br/com/planoteologico2027/core/database/PlanoMigrations.kt'),
+    'utf8',
+  );
+
+  // Dexie non-destructive 3-stage composite PK migration v4 -> v5 -> v6
+  assert.ok(dbTs.includes('this.version(4)'), 'db.ts must define v4 snapshot backup stage');
+  assert.ok(dbTs.includes('this.version(5)'), 'db.ts must define v5 legacy PK drop stage');
+  assert.ok(dbTs.includes('this.version(6)'), 'db.ts must define v6 composite [scope+id] stage');
+  assert.ok(dbTs.includes('[scope+id]'), 'db.ts must use composite [scope+id] primary keys');
+  assert.ok(dbTs.includes('commitOutboxItemSynced'), 'db.ts must expose optimistic Outbox version guard');
+
+  // Single-strategy OAuth PKCE (zero duplicate manual exchangeCodeForSession in executable code)
+  assert.ok(supabaseTs.includes('initializeAuthSessionOnce'), 'supabase.ts must expose StrictMode-safe auth bootstrap singleton');
+  assert.equal(
+    supabaseCodeOnly.includes('exchangeCodeForSession('),
+    false,
+    'supabase.ts must NOT manually call exchangeCodeForSession when detectSessionInUrl: true is active',
+  );
+  assert.ok(supabaseTs.includes('ignoreDuplicates: true'), 'Parent auto-ensure must use ignoreDuplicates: true');
+  assert.ok(supabaseTs.includes('fetchAllPaginatedRows'), 'Pull engine must paginate >1000 rows');
+
+  // SQL v5 migration
+  assert.ok(pgV5.includes("'quiz_attempt'"), 'SQL v5 must allow quiz_attempt in user_progress');
+  assert.ok(pgV5.includes("'highlight'"), 'SQL v5 must allow highlight in user_progress');
+  assert.ok(pgV5.includes('create policy "owner_update" on public.subject_books'), 'SQL v5 must harden subject_books UPDATE RLS');
+
+  // Android 4.5 alignment
+  assert.ok(androidModels.includes('data class Partial('), 'Android CloudSyncState must include Partial');
+  assert.ok(androidGateway.includes('syncMutex.withLock'), 'Android CloudSyncGateway must enforce single-flight Mutex');
+  assert.ok(androidGateway.includes('resolution=ignore-duplicates'), 'Android ensureParentPlanRemote must use ignore-duplicates');
+  assert.ok(androidGateway.includes('executePaginatedGetJson'), 'Android pull must paginate remote rows');
+  assert.ok(androidMigrations.includes('val MIGRATION_4_5'), 'Android PlanoMigrations must define non-destructive MIGRATION_4_5');
+});
+

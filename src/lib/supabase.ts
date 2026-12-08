@@ -1,11 +1,19 @@
 import { createClient, type SupabaseClient, type User as SupabaseAuthUser } from '@supabase/supabase-js';
 import {
   allRecords,
+  commitOutboxItemSynced,
   db,
   enqueueSyncOutbox,
+  exportFullScopeBackup,
   favoriteKey,
+  getSyncCursor,
+  inspectOutboxAudit,
   OFFICIAL_PLAN_2027_ID,
   recordKey,
+  recordOutboxItemFailure,
+  resetOutboxRetryBackoff,
+  scopedKey,
+  setSyncCursor,
   type AcademicPlanRecord,
   type BookFormat,
   type BookLibraryFormat,
@@ -17,6 +25,7 @@ import {
   type EntityType,
   type FavoriteItem,
   type FlashcardRecord,
+  type OutboxAuditSummary,
   type ProgressPayload,
   type ProgressRecord,
   type StudySessionRecord,
@@ -73,7 +82,46 @@ export type CloudSyncVisualState =
   | 'pending'
   | 'syncing'
   | 'synced'
+  | 'partial'
   | 'error';
+
+export type SyncErrorCategory =
+  | 'dependency_fk'
+  | 'rls_permission'
+  | 'auth_session'
+  | 'schema_constraint'
+  | 'network'
+  | 'unknown';
+
+export interface SyncItemError {
+  phase: 'profile' | 'push' | 'pull';
+  entityType: string;
+  entityId: string;
+  category: SyncErrorCategory;
+  message: string;
+  code?: string;
+}
+
+export type SyncOutcomeStatus = 'synced' | 'partial' | 'error' | 'offline' | 'cancelled';
+
+export interface SyncExecutionResult {
+  status: SyncOutcomeStatus;
+  completedFullSync: boolean;
+  pushed: number;
+  pulled: number;
+  pendingRemaining: number;
+  pendingEligible: number;
+  awaitingRetry: number;
+  failedCount: number;
+  privateLocalOnlyCount: number;
+  conflictsResolved: number;
+  dependencyFailures: number;
+  errors: SyncItemError[];
+  earliestNextRetryAt: string | null;
+  profilePatch?: SyncProfilePatch | null;
+  outboxAudit: OutboxAuditSummary;
+  completedAt: string;
+}
 
 export interface SyncProfilePatch {
   displayName?: string;
@@ -81,6 +129,80 @@ export interface SyncProfilePatch {
   autoSync?: boolean;
   allowPrivateNotesSync?: boolean;
   allowJournalSync?: boolean;
+}
+
+export function classifySyncErrorCategory(rawError: unknown): {
+  category: SyncErrorCategory;
+  message: string;
+  code?: string;
+} {
+  const errObj = (rawError ?? {}) as { code?: string; message?: string; details?: string; hint?: string };
+  const code = typeof errObj.code === 'string' ? errObj.code : undefined;
+  const rawMessage =
+    rawError instanceof Error
+      ? rawError.message
+      : typeof errObj.message === 'string'
+        ? errObj.message
+        : 'Erro desconhecido durante a sincronização.';
+  const lower = `${code ?? ''} ${rawMessage} ${errObj.details ?? ''}`.toLowerCase();
+
+  if (code === '23503' || lower.includes('foreign key') || lower.includes('violates foreign key')) {
+    return {
+      category: 'dependency_fk',
+      code,
+      message: 'Dependência ausente na nuvem (plano, disciplina ou livro ainda não sincronizado).',
+    };
+  }
+  if (code === '42501' || lower.includes('row-level security') || lower.includes('permission denied')) {
+    return {
+      category: 'rls_permission',
+      code,
+      message: 'Permissão negada pelas políticas de segurança da conta (RLS).',
+    };
+  }
+  if (code === '23514' || code === '22P02' || lower.includes('check constraint') || lower.includes('invalid input syntax')) {
+    return {
+      category: 'schema_constraint',
+      code,
+      message: `Registro fora do formato esperado pelo banco: ${rawMessage}`,
+    };
+  }
+  if (lower.includes('jwt') || lower.includes('session') || lower.includes('not authenticated') || lower.includes('401')) {
+    return {
+      category: 'auth_session',
+      code,
+      message: 'Sessão Google expirada ou inválida. Entre novamente com sua conta Google.',
+    };
+  }
+  if (lower.includes('failed to fetch') || lower.includes('network') || lower.includes('timeout') || lower.includes('offline')) {
+    return {
+      category: 'network',
+      code,
+      message: 'Falha de conexão com a nuvem. Suas alterações continuam protegidas localmente.',
+    };
+  }
+  return { category: 'unknown', code, message: rawMessage };
+}
+
+export function computeSyncExecutionStatus(params: {
+  pushed: number;
+  pulled: number;
+  pendingEligible: number;
+  awaitingRetry: number;
+  failedCount: number;
+  pullErrorsCount: number;
+}): { status: 'synced' | 'partial' | 'error'; completedFullSync: boolean } {
+  const hasAnyError = params.failedCount > 0 || params.pullErrorsCount > 0;
+  const hasPendingWork = params.pendingEligible > 0 || params.awaitingRetry > 0;
+  const completedFullSync = !hasAnyError && !hasPendingWork;
+
+  if (completedFullSync) {
+    return { status: 'synced', completedFullSync: true };
+  }
+  if (params.pushed > 0 || params.pulled > 0 || (!hasAnyError && hasPendingWork)) {
+    return { status: 'partial', completedFullSync: false };
+  }
+  return { status: 'error', completedFullSync: false };
 }
 
 export function mapSupabaseUser(user: SupabaseAuthUser | null | undefined): AuthenticatedGoogleUser | null {
@@ -203,6 +325,9 @@ export function stripOAuthCallbackParams(): void {
 
 export function translateOAuthCallbackError(rawMessage?: string | null): string {
   const lower = (rawMessage ?? '').toLowerCase();
+  if (lower.includes('invalid_client') || lower.includes('unable to exchange external code')) {
+    return 'A credencial OAuth do Google no Supabase rejeitou a troca do código externo (invalid_client). Verifique o Client ID/Secret no painel Supabase Auth e tente novamente.';
+  }
   if (lower.includes('code verifier') || lower.includes('flow_state_not_found') || lower.includes('pkce')) {
     return 'O código de segurança PKCE não foi encontrado nesta aba. Inicie o login com Google diretamente em uma aba externa do navegador e conclua o retorno na mesma aba.';
   }
@@ -215,6 +340,112 @@ export function translateOAuthCallbackError(rawMessage?: string | null): string 
   return rawMessage
     ? `Não foi possível concluir a troca de sessão com o Google: ${rawMessage}`
     : 'Não foi possível concluir a autenticação com Google. Tente novamente.';
+}
+
+export interface AuthInitResult {
+  user: AuthenticatedGoogleUser | null;
+  callbackError: string | null;
+  hadCallbackCode: boolean;
+}
+
+let authInitSingletonPromise: Promise<AuthInitResult> | null = null;
+
+/**
+ * Plano Teológico 4.5 — Inicialização única de sessão OAuth (estratégia única).
+ *
+ * Depende exclusivamente de `detectSessionInUrl: true` do singleton `supabase` (PKCE S256),
+ * sem chamar `exchangeCodeForSession()` manualmente em paralelo e protegendo contra
+ * dupla execução do React StrictMode.
+ */
+export function initializeAuthSessionOnce(): Promise<AuthInitResult> {
+  if (!authInitSingletonPromise) {
+    authInitSingletonPromise = (async (): Promise<AuthInitResult> => {
+      const redirectError = consumeOAuthRedirectError();
+      const hadCallbackCode = hasOAuthCallbackCode();
+
+      if (!supabase) {
+        if (hadCallbackCode) stripOAuthCallbackParams();
+        return { user: null, callbackError: redirectError, hadCallbackCode };
+      }
+
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        let mappedUser = mapSupabaseUser(data.session?.user);
+        let callbackError = redirectError;
+
+        if (error) {
+          callbackError = translateOAuthCallbackError(error.message);
+        }
+
+        // Caso o callback ainda esteja em processamento interno pelo client, aguarda brevemente antes de concluir erro
+        if (!mappedUser && !callbackError && hadCallbackCode) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          const retrySession = await supabase.auth.getSession();
+          mappedUser = mapSupabaseUser(retrySession.data.session?.user);
+          if (retrySession.error) {
+            callbackError = translateOAuthCallbackError(retrySession.error.message);
+          } else if (!mappedUser) {
+            callbackError = translateOAuthCallbackError(
+              'PKCE code verifier ausente ou código de autorização já consumido nesta aba.',
+            );
+          }
+        }
+
+        if (hadCallbackCode || redirectError) {
+          stripOAuthCallbackParams();
+        }
+
+        return {
+          user: mappedUser,
+          callbackError,
+          hadCallbackCode,
+        };
+      } catch (err) {
+        if (hadCallbackCode) stripOAuthCallbackParams();
+        return {
+          user: null,
+          callbackError: translateOAuthCallbackError(err instanceof Error ? err.message : undefined),
+          hadCallbackCode,
+        };
+      }
+    })();
+  }
+  return authInitSingletonPromise;
+}
+
+export function resetAuthInitForTests(): void {
+  authInitSingletonPromise = null;
+}
+
+/**
+ * Valida que existe uma sessão Supabase ativa e que o usuário autenticado corresponde ao `expectedUserId`
+ * antes de executar qualquer leitura ou gravação remota.
+ */
+export async function verifyAuthenticatedSessionUser(
+  expectedUserId: string,
+): Promise<{ valid: boolean; reason?: string }> {
+  if (!supabase) {
+    return { valid: false, reason: 'Supabase não configurado nesta compilação.' };
+  }
+  const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+  if (sessionErr || !sessionData.session?.access_token) {
+    return { valid: false, reason: 'Sessão Google expirada ou desconectada. Faça login novamente.' };
+  }
+  if (sessionData.session.user.id !== expectedUserId) {
+    return { valid: false, reason: 'A conta autenticada foi alterada durante a sincronização.' };
+  }
+  // Valida também o token junto ao Auth se possível (garante que o JWT não foi revogado)
+  const { data: userData, error: userErr } = await supabase.auth.getUser();
+  if (userErr || !userData.user) {
+    return {
+      valid: false,
+      reason: userErr?.message || 'Não foi possível validar sua sessão Google na nuvem.',
+    };
+  }
+  if (userData.user.id !== expectedUserId) {
+    return { valid: false, reason: 'A sessão ativa pertence a outra conta Google.' };
+  }
+  return { valid: true };
 }
 
 /**
@@ -374,24 +605,52 @@ export async function inspectGuestMigrationNeed(userId: string): Promise<GuestMi
   };
 }
 
+function normalizeBookTitleKey(title: string, author?: string): string {
+  const norm = (value: string) =>
+    value
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  return `${norm(title)}::${norm(author ?? '')}`;
+}
+
 /**
- * Migra dados locais do modo offline (`scope = 'guest'`) para a conta autenticada sem perda de dados
- * e enfileira todas as entidades na fila Outbox para envio seguro à nuvem.
+ * Migra dados locais do modo offline (`scope = 'guest'`) para a conta autenticada sem perda de dados:
+ * - Salva snapshot JSON completo de segurança em `db.meta` antes de copiar qualquer registro.
+ * - Preserva intactos os registros do escopo `guest` graças às chaves compostas `[scope+id]`.
+ * - Deduplica livros por título/autor normalizados para nunca gerar 347 livros duplicados entre dispositivos.
+ * - Preserva IDs, versões, datas, histórico de leitura e tombstones.
  */
 export async function migrateGuestDataToAccount(
   userId: string,
   strategy: 'merge' | 'keep_remote_only',
-): Promise<{ migratedCount: number }> {
+): Promise<{ migratedCount: number; skippedDuplicates: number; backupSaved: boolean }> {
   if (strategy === 'keep_remote_only') {
-    return { migratedCount: 0 };
+    return { migratedCount: 0, skippedDuplicates: 0, backupSaved: false };
+  }
+
+  let backupSaved = false;
+  try {
+    const guestSnapshot = await exportFullScopeBackup('guest');
+    await db.meta.put({
+      key: `pre-guest-migration-backup:${userId}`,
+      value: JSON.stringify(guestSnapshot),
+    });
+    backupSaved = true;
+  } catch {
+    backupSaved = false;
   }
 
   let migratedCount = 0;
+  let skippedDuplicates = 0;
 
   const [
     guestPlans,
     guestSubjects,
     guestBooks,
+    existingUserBooks,
     guestLinks,
     guestLessons,
     guestAssignments,
@@ -407,6 +666,7 @@ export async function migrateGuestDataToAccount(
     db.academicPlans.where('scope').equals('guest').toArray(),
     db.subjects.where('scope').equals('guest').toArray(),
     db.customBooks.where('scope').equals('guest').toArray(),
+    db.customBooks.where('scope').equals(userId).toArray(),
     db.subjectBooks.where('scope').equals('guest').toArray(),
     db.customLessons.where('scope').equals('guest').toArray(),
     db.customAssignments.where('scope').equals('guest').toArray(),
@@ -420,11 +680,23 @@ export async function migrateGuestDataToAccount(
     db.highlights.where('scope').equals('guest').toArray(),
   ]);
 
+  const existingBookByTitleKey = new Map<string, BookRecord>();
+  for (const existingBook of existingUserBooks) {
+    if (!existingBook.deletedAt) {
+      existingBookByTitleKey.set(normalizeBookTitleKey(existingBook.title, existingBook.author), existingBook);
+    }
+  }
+  const remappedBookIds = new Map<string, string>();
+
   for (const plan of guestPlans) {
     if (plan.deletedAt) continue;
-    const existing = await db.academicPlans.get(plan.id);
-    if (!existing || existing.scope !== userId) {
-      const cloned: AcademicPlanRecord = { ...plan, scope: userId };
+    const existing = await db.academicPlans.get(scopedKey(userId, plan.id));
+    if (!existing || Date.parse(plan.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: AcademicPlanRecord = {
+        ...plan,
+        scope: userId,
+        version: Math.max(plan.version ?? 1, (existing?.version ?? 0) + 1),
+      };
       await db.academicPlans.put(cloned);
       await enqueueSyncOutbox({
         scope: userId,
@@ -440,28 +712,56 @@ export async function migrateGuestDataToAccount(
 
   for (const subj of guestSubjects) {
     if (subj.deletedAt) continue;
-    const cloned: SubjectRecord = { ...subj, scope: userId };
-    await db.subjects.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'subject',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId,
-      payload: cloned as unknown as Record<string, unknown>,
-      version: cloned.version,
-    });
-    migratedCount++;
+    const existing = await db.subjects.get(scopedKey(userId, subj.id));
+    if (!existing || Date.parse(subj.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: SubjectRecord = {
+        ...subj,
+        scope: userId,
+        version: Math.max(subj.version ?? 1, (existing?.version ?? 0) + 1),
+      };
+      await db.subjects.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'subject',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId,
+        payload: cloned as unknown as Record<string, unknown>,
+        version: cloned.version,
+      });
+      migratedCount++;
+    }
   }
 
   for (const book of guestBooks) {
     if (book.deletedAt) continue;
-    const cloned: BookRecord = { ...book, scope: userId };
+    const titleKey = normalizeBookTitleKey(book.title, book.author);
+    const duplicate = existingBookByTitleKey.get(titleKey);
+    if (duplicate && duplicate.id !== book.id) {
+      remappedBookIds.set(book.id, duplicate.id);
+      skippedDuplicates++;
+      continue;
+    }
+    const existing = await db.customBooks.get(scopedKey(userId, book.id));
+    if (existing && Date.parse(existing.updatedAt) >= Date.parse(book.updatedAt)) {
+      skippedDuplicates++;
+      continue;
+    }
+    const cloned: BookRecord = {
+      ...book,
+      scope: userId,
+      version: Math.max(book.version ?? 1, (existing?.version ?? 0) + 1),
+    };
     await db.customBooks.put(cloned);
+    existingBookByTitleKey.set(titleKey, cloned);
+    const isSeed = book.id.startsWith('seed-lib-') || book.technicalMetadata?.importSource === 'library_import_seed';
     await enqueueSyncOutbox({
       scope: userId,
       entityType: 'book',
       entityId: cloned.id,
-      payload: cloned as unknown as Record<string, unknown>,
+      payload: {
+        ...(cloned as unknown as Record<string, unknown>),
+        ...(isSeed ? { source: 'library_import_seed' } : {}),
+      },
       version: cloned.version,
     });
     migratedCount++;
@@ -469,47 +769,71 @@ export async function migrateGuestDataToAccount(
 
   for (const link of guestLinks) {
     if (link.deletedAt) continue;
-    const cloned: SubjectBookCrossRef = { ...link, scope: userId };
-    await db.subjectBooks.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'subject_book',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId,
-      payload: cloned as unknown as Record<string, unknown>,
-      version: cloned.version,
-    });
-    migratedCount++;
+    const targetBookId = remappedBookIds.get(link.bookId) ?? link.bookId;
+    const existing = await db.subjectBooks.get(scopedKey(userId, link.id));
+    if (!existing || Date.parse(link.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: SubjectBookCrossRef = {
+        ...link,
+        scope: userId,
+        bookId: targetBookId,
+        version: Math.max(link.version ?? 1, (existing?.version ?? 0) + 1),
+      };
+      await db.subjectBooks.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'subject_book',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId,
+        payload: cloned as unknown as Record<string, unknown>,
+        version: cloned.version,
+      });
+      migratedCount++;
+    }
   }
 
   for (const lesson of guestLessons) {
     if (lesson.deletedAt) continue;
-    const cloned: CustomLessonRecord = { ...lesson, scope: userId };
-    await db.customLessons.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'custom_lesson',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId,
-      payload: cloned as unknown as Record<string, unknown>,
-      version: cloned.version,
-    });
-    migratedCount++;
+    const existing = await db.customLessons.get(scopedKey(userId, lesson.id));
+    if (!existing || Date.parse(lesson.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: CustomLessonRecord = {
+        ...lesson,
+        scope: userId,
+        linkedBookIds: (lesson.linkedBookIds ?? []).map(bid => remappedBookIds.get(bid) ?? bid),
+        version: Math.max(lesson.version ?? 1, (existing?.version ?? 0) + 1),
+      };
+      await db.customLessons.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'custom_lesson',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId,
+        payload: cloned as unknown as Record<string, unknown>,
+        version: cloned.version,
+      });
+      migratedCount++;
+    }
   }
 
   for (const assignment of guestAssignments) {
     if (assignment.deletedAt) continue;
-    const cloned: CustomAssignmentRecord = { ...assignment, scope: userId };
-    await db.customAssignments.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'custom_assignment',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId,
-      payload: cloned as unknown as Record<string, unknown>,
-      version: cloned.version,
-    });
-    migratedCount++;
+    const existing = await db.customAssignments.get(scopedKey(userId, assignment.id));
+    if (!existing || Date.parse(assignment.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: CustomAssignmentRecord = {
+        ...assignment,
+        scope: userId,
+        version: Math.max(assignment.version ?? 1, (existing?.version ?? 0) + 1),
+      };
+      await db.customAssignments.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'custom_assignment',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId,
+        payload: cloned as unknown as Record<string, unknown>,
+        version: cloned.version,
+      });
+      migratedCount++;
+    }
   }
 
   for (const rec of guestRecords) {
@@ -552,54 +876,66 @@ export async function migrateGuestDataToAccount(
   }
 
   for (const note of guestNotes) {
-    const cloned: TheologicalNote = { ...note, scope: userId };
-    await db.notes.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'note',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
-      payload: cloned as unknown as Record<string, unknown>,
-      isPrivateContent: true,
-    });
-    migratedCount++;
+    const existing = await db.notes.get(scopedKey(userId, note.id));
+    if (!existing || Date.parse(note.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: TheologicalNote = { ...note, scope: userId };
+      await db.notes.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'note',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
+        payload: cloned as unknown as Record<string, unknown>,
+        isPrivateContent: true,
+      });
+      migratedCount++;
+    }
   }
   for (const j of guestJournal) {
-    const cloned: DevotionalJournalEntry = { ...j, scope: userId };
-    await db.journal.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'devotional_journal',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
-      payload: cloned as unknown as Record<string, unknown>,
-      isPrivateContent: true,
-    });
-    migratedCount++;
+    const existing = await db.journal.get(scopedKey(userId, j.id));
+    if (!existing || Date.parse(j.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: DevotionalJournalEntry = { ...j, scope: userId };
+      await db.journal.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'devotional_journal',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
+        payload: cloned as unknown as Record<string, unknown>,
+        isPrivateContent: true,
+      });
+      migratedCount++;
+    }
   }
   for (const s of guestSessions) {
-    const cloned: StudySessionRecord = { ...s, scope: userId };
-    await db.studySessions.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'study_session',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
-      payload: cloned as unknown as Record<string, unknown>,
-    });
-    migratedCount++;
+    const existing = await db.studySessions.get(scopedKey(userId, s.id));
+    if (!existing) {
+      const cloned: StudySessionRecord = { ...s, scope: userId };
+      await db.studySessions.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'study_session',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
+        payload: cloned as unknown as Record<string, unknown>,
+      });
+      migratedCount++;
+    }
   }
   for (const f of guestFlashcards) {
-    const cloned: FlashcardRecord = { ...f, scope: userId };
-    await db.flashcards.put(cloned);
-    await enqueueSyncOutbox({
-      scope: userId,
-      entityType: 'flashcard',
-      entityId: cloned.id,
-      academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
-      payload: cloned as unknown as Record<string, unknown>,
-    });
-    migratedCount++;
+    const existing = await db.flashcards.get(scopedKey(userId, f.id));
+    if (!existing || Date.parse(f.updatedAt) > Date.parse(existing.updatedAt)) {
+      const cloned: FlashcardRecord = { ...f, scope: userId };
+      await db.flashcards.put(cloned);
+      await enqueueSyncOutbox({
+        scope: userId,
+        entityType: 'flashcard',
+        entityId: cloned.id,
+        academicPlanId: cloned.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
+        payload: cloned as unknown as Record<string, unknown>,
+      });
+      migratedCount++;
+    }
   }
   for (const q of guestQuizzes) {
     await db.quizAttempts.put({ ...q, scope: userId });
@@ -619,7 +955,7 @@ export async function migrateGuestDataToAccount(
     await db.highlights.put({ ...hl, scope: userId });
   }
 
-  return { migratedCount };
+  return { migratedCount, skippedDuplicates, backupSaved };
 }
 
 type RemoteProgress = {
@@ -785,11 +1121,15 @@ const ALLOWED_PROGRESS_ENTITY_TYPES = new Set([
 ]);
 
 /**
- * Resolve o registro completo autoritativo do Dexie antes de enviar ao Supabase,
+ * Resolve o registro completo autoritativo do Dexie (escopo + id) antes de enviar ao Supabase,
  * evitando payloads incompletos quando o outbox foi enfileirado apenas com `{ operation }`.
  */
-async function hydratePlanForPush(id: string, fallback: Record<string, unknown>): Promise<AcademicPlanRecord | null> {
-  const local = await db.academicPlans.get(id);
+async function hydratePlanForPush(
+  scope: string,
+  id: string,
+  fallback: Record<string, unknown>,
+): Promise<AcademicPlanRecord | null> {
+  const local = await db.academicPlans.get(scopedKey(scope, id));
   if (local) return local;
   if (typeof fallback.title === 'string' && typeof fallback.year === 'number') {
     return fallback as unknown as AcademicPlanRecord;
@@ -797,8 +1137,12 @@ async function hydratePlanForPush(id: string, fallback: Record<string, unknown>)
   return null;
 }
 
-async function hydrateSubjectForPush(id: string, fallback: Record<string, unknown>): Promise<SubjectRecord | null> {
-  const local = await db.subjects.get(id);
+async function hydrateSubjectForPush(
+  scope: string,
+  id: string,
+  fallback: Record<string, unknown>,
+): Promise<SubjectRecord | null> {
+  const local = await db.subjects.get(scopedKey(scope, id));
   if (local) return local;
   if (typeof fallback.name === 'string' && typeof fallback.academicPlanId === 'string') {
     return fallback as unknown as SubjectRecord;
@@ -806,8 +1150,12 @@ async function hydrateSubjectForPush(id: string, fallback: Record<string, unknow
   return null;
 }
 
-async function hydrateBookForPush(id: string, fallback: Record<string, unknown>): Promise<BookRecord | null> {
-  const local = await db.customBooks.get(id);
+async function hydrateBookForPush(
+  scope: string,
+  id: string,
+  fallback: Record<string, unknown>,
+): Promise<BookRecord | null> {
+  const local = await db.customBooks.get(scopedKey(scope, id));
   if (local) return local;
   if (typeof fallback.title === 'string' && typeof fallback.author === 'string') {
     return fallback as unknown as BookRecord;
@@ -816,10 +1164,11 @@ async function hydrateBookForPush(id: string, fallback: Record<string, unknown>)
 }
 
 async function hydrateSubjectBookForPush(
+  scope: string,
   id: string,
   fallback: Record<string, unknown>,
 ): Promise<SubjectBookCrossRef | null> {
-  const local = await db.subjectBooks.get(id);
+  const local = await db.subjectBooks.get(scopedKey(scope, id));
   if (local) return local;
   if (typeof fallback.subjectId === 'string' && typeof fallback.bookId === 'string') {
     return fallback as unknown as SubjectBookCrossRef;
@@ -827,8 +1176,12 @@ async function hydrateSubjectBookForPush(
   return null;
 }
 
-async function hydrateLessonForPush(id: string, fallback: Record<string, unknown>): Promise<CustomLessonRecord | null> {
-  const local = await db.customLessons.get(id);
+async function hydrateLessonForPush(
+  scope: string,
+  id: string,
+  fallback: Record<string, unknown>,
+): Promise<CustomLessonRecord | null> {
+  const local = await db.customLessons.get(scopedKey(scope, id));
   if (local) return local;
   if (typeof fallback.title === 'string' && typeof fallback.academicPlanId === 'string') {
     return fallback as unknown as CustomLessonRecord;
@@ -837,10 +1190,11 @@ async function hydrateLessonForPush(id: string, fallback: Record<string, unknown
 }
 
 async function hydrateAssignmentForPush(
+  scope: string,
   id: string,
   fallback: Record<string, unknown>,
 ): Promise<CustomAssignmentRecord | null> {
-  const local = await db.customAssignments.get(id);
+  const local = await db.customAssignments.get(scopedKey(scope, id));
   if (local) return local;
   if (typeof fallback.title === 'string' && typeof fallback.academicPlanId === 'string') {
     return fallback as unknown as CustomAssignmentRecord;
@@ -1029,9 +1383,49 @@ export async function syncUserProfile(
   return null;
 }
 
+const SYNC_PULL_PAGE_SIZE = 500;
+
+async function fetchAllPaginatedRows<T extends Record<string, unknown>>(
+  tableName: string,
+  selectColumns: string,
+  userId: string,
+  cursorIso: string | null,
+  isCancelled?: () => boolean,
+): Promise<T[]> {
+  if (!supabase) return [];
+  const collected: T[] = [];
+  let offset = 0;
+
+  while (true) {
+    if (isCancelled?.()) break;
+    let query = supabase
+      .from(tableName)
+      .select(selectColumns)
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: true })
+      .range(offset, offset + SYNC_PULL_PAGE_SIZE - 1);
+
+    if (cursorIso) {
+      query = query.gt('updated_at', cursorIso);
+    }
+
+    const { data, error } = await query;
+    if (error) throw error;
+    const rows = (data ?? []) as unknown as T[];
+    collected.push(...rows);
+    if (rows.length < SYNC_PULL_PAGE_SIZE) break;
+    offset += SYNC_PULL_PAGE_SIZE;
+  }
+
+  return collected;
+}
+
 /**
- * RF02: Sincronização completa bidirecional com Outbox (retry + backoff exponencial + tombstones + RLS)
- * cobrindo integralmente as 8 tabelas PostgreSQL:
+ * RF02 / Plano Teológico 4.5: Sincronização completa bidirecional com Outbox (retry + backoff + tombstones + RLS),
+ * paginação de leitura (`SYNC_PULL_PAGE_SIZE = 500`), cursor incremental, guard otimista de Outbox,
+ * auto-garantia de registros pai sem sobrescrita (`ignoreDuplicates: true`) e relatório honesto (`SyncExecutionResult`).
+ *
+ * Cobre integralmente as 8 tabelas PostgreSQL:
  *   1. user_profiles
  *   2. academic_plans
  *   3. subjects
@@ -1040,7 +1434,6 @@ export async function syncUserProfile(
  *   6. custom_lessons
  *   7. custom_assignments
  *   8. user_progress
- * Utiliza chaves compostas `(user_id, id)` nas tabelas normalizadas para isolamento multiusuário total.
  */
 export async function syncProgress(
   userId: string,
@@ -1051,7 +1444,12 @@ export async function syncProgress(
     >
   >,
   authUser?: AuthenticatedGoogleUser | null,
-): Promise<{ pulled: number; pushed: number; pendingRemaining: number; profilePatch?: SyncProfilePatch | null }> {
+  options?: {
+    resetBackoff?: boolean;
+    fullPull?: boolean;
+    isCancelled?: () => boolean;
+  },
+): Promise<SyncExecutionResult> {
   if (!supabase) {
     throw new Error(
       supabaseConfigError ||
@@ -1062,41 +1460,69 @@ export async function syncProgress(
     throw new Error('Dispositivo sem conexão com a internet. Suas alterações seguem protegidas localmente.');
   }
 
+  const isCancelled = options?.isCancelled ?? (() => false);
+
+  // Valida sessão autenticada antes de qualquer leitura/escrita remota
+  const sessionCheck = await verifyAuthenticatedSessionUser(userId);
+  if (!sessionCheck.valid) {
+    throw new Error(sessionCheck.reason || 'Sessão Google inválida ou expirada.');
+  }
+
+  if (options?.resetBackoff) {
+    await resetOutboxRetryBackoff(userId);
+  }
+
   let pushed = 0;
   let pulled = 0;
+  let conflictsResolved = 0;
+  let dependencyFailures = 0;
+  const errors: SyncItemError[] = [];
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
   // 0. Sync `public.user_profiles` (8ª tabela)
   let profilePatch: SyncProfilePatch | null = null;
-  if (authUser && authUser.id === userId) {
-    profilePatch = await syncUserProfile(authUser, privacy);
-    pushed++;
-    if (profilePatch) pulled++;
+  if (authUser && authUser.id === userId && !isCancelled()) {
+    try {
+      profilePatch = await syncUserProfile(authUser, privacy);
+      pushed++;
+      if (profilePatch) pulled++;
+    } catch (err) {
+      const classified = classifySyncErrorCategory(err);
+      errors.push({
+        phase: 'profile',
+        entityType: 'user_profiles',
+        entityId: userId,
+        category: classified.category,
+        code: classified.code,
+        message: classified.message,
+      });
+    }
   }
 
   // Track parent rows ensured remotely during this sync cycle to prevent FK/RLS violations
+  // Usa `ignoreDuplicates: true` (ON CONFLICT DO NOTHING) para JAMAIS sobrescrever um registro pai mais novo na nuvem!
   const ensuredPlanIds = new Set<string>();
   const ensuredSubjectIds = new Set<string>();
   const ensuredBookIds = new Set<string>();
 
   const ensureParentPlanExists = async (planId: string): Promise<void> => {
     if (!planId || ensuredPlanIds.has(planId)) return;
-    let plan = await db.academicPlans.get(planId);
+    let plan = await db.academicPlans.get(scopedKey(userId, planId));
     if (!plan && planId === OFFICIAL_PLAN_2027_ID) {
       plan = createOfficial2027Plan(userId);
     }
     if (!plan) return;
     const { error } = await supabase
       .from('academic_plans')
-      .upsert(buildPlanUpsertRow(plan, userId), { onConflict: 'user_id,id' });
+      .upsert(buildPlanUpsertRow(plan, userId), { onConflict: 'user_id,id', ignoreDuplicates: true });
     if (error) throw error;
     ensuredPlanIds.add(planId);
   };
 
   const ensureParentSubjectExists = async (subjectId: string, fallbackPlanId?: string): Promise<void> => {
     if (!subjectId || ensuredSubjectIds.has(subjectId)) return;
-    const subject = await db.subjects.get(subjectId);
+    const subject = await db.subjects.get(scopedKey(userId, subjectId));
     if (!subject) {
       if (fallbackPlanId) await ensureParentPlanExists(fallbackPlanId);
       return;
@@ -1104,18 +1530,18 @@ export async function syncProgress(
     await ensureParentPlanExists(subject.academicPlanId);
     const { error } = await supabase
       .from('subjects')
-      .upsert(buildSubjectUpsertRow(subject, userId), { onConflict: 'user_id,id' });
+      .upsert(buildSubjectUpsertRow(subject, userId), { onConflict: 'user_id,id', ignoreDuplicates: true });
     if (error) throw error;
     ensuredSubjectIds.add(subjectId);
   };
 
   const ensureParentBookExists = async (bookId: string): Promise<void> => {
     if (!bookId || bookId.startsWith('book-') || ensuredBookIds.has(bookId)) return;
-    const book = await db.customBooks.get(bookId);
+    const book = await db.customBooks.get(scopedKey(userId, bookId));
     if (!book) return;
     const { error } = await supabase
       .from('books')
-      .upsert(buildBookUpsertRow(book, userId), { onConflict: 'user_id,id' });
+      .upsert(buildBookUpsertRow(book, userId), { onConflict: 'user_id,id', ignoreDuplicates: true });
     if (error) throw error;
     ensuredBookIds.add(bookId);
   };
@@ -1138,11 +1564,12 @@ export async function syncProgress(
     );
 
   for (const item of outboxItems) {
+    if (isCancelled()) break;
     try {
       if (item.entityType === 'academic_plan') {
-        const p = await hydratePlanForPush(item.entityId, item.payload);
+        const p = await hydratePlanForPush(userId, item.entityId, item.payload);
         if (!p) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
         const { error } = await supabase
@@ -1151,9 +1578,9 @@ export async function syncProgress(
         if (error) throw error;
         ensuredPlanIds.add(p.id);
       } else if (item.entityType === 'subject') {
-        const s = await hydrateSubjectForPush(item.entityId, item.payload);
+        const s = await hydrateSubjectForPush(userId, item.entityId, item.payload);
         if (!s) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
         await ensureParentPlanExists(s.academicPlanId);
@@ -1163,9 +1590,9 @@ export async function syncProgress(
         if (error) throw error;
         ensuredSubjectIds.add(s.id);
       } else if (item.entityType === 'book') {
-        const b = await hydrateBookForPush(item.entityId, item.payload);
+        const b = await hydrateBookForPush(userId, item.entityId, item.payload);
         if (!b) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
         const { error } = await supabase
@@ -1174,9 +1601,9 @@ export async function syncProgress(
         if (error) throw error;
         ensuredBookIds.add(b.id);
       } else if (item.entityType === 'subject_book') {
-        const sb = await hydrateSubjectBookForPush(item.entityId, item.payload);
+        const sb = await hydrateSubjectBookForPush(userId, item.entityId, item.payload);
         if (!sb) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
         await ensureParentPlanExists(sb.academicPlanId);
@@ -1207,9 +1634,9 @@ export async function syncProgress(
         );
         if (error) throw error;
       } else if (item.entityType === 'custom_lesson') {
-        const l = await hydrateLessonForPush(item.entityId, item.payload);
+        const l = await hydrateLessonForPush(userId, item.entityId, item.payload);
         if (!l) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
         await ensureParentPlanExists(l.academicPlanId);
@@ -1244,9 +1671,9 @@ export async function syncProgress(
         );
         if (error) throw error;
       } else if (item.entityType === 'custom_assignment') {
-        const a = await hydrateAssignmentForPush(item.entityId, item.payload);
+        const a = await hydrateAssignmentForPush(userId, item.entityId, item.payload);
         if (!a) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
         await ensureParentPlanExists(a.academicPlanId);
@@ -1283,22 +1710,22 @@ export async function syncProgress(
                   : item.entityType;
 
         if (!ALLOWED_PROGRESS_ENTITY_TYPES.has(mappedEntityType)) {
-          await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
           continue;
         }
 
         let resolvedPayload = item.payload;
         if (item.entityType === 'study_session') {
-          const s = await db.studySessions.get(item.entityId);
+          const s = await db.studySessions.get(scopedKey(userId, item.entityId));
           if (s) resolvedPayload = s as unknown as Record<string, unknown>;
         } else if (item.entityType === 'flashcard') {
-          const f = await db.flashcards.get(item.entityId);
+          const f = await db.flashcards.get(scopedKey(userId, item.entityId));
           if (f) resolvedPayload = f as unknown as Record<string, unknown>;
         } else if (item.entityType === 'note') {
-          const n = await db.notes.get(item.entityId);
+          const n = await db.notes.get(scopedKey(userId, item.entityId));
           if (n) resolvedPayload = n as unknown as Record<string, unknown>;
         } else if (item.entityType === 'devotional_journal') {
-          const j = await db.journal.get(item.entityId);
+          const j = await db.journal.get(scopedKey(userId, item.entityId));
           if (j) resolvedPayload = j as unknown as Record<string, unknown>;
         } else if (item.entityType === 'favorite') {
           const fav = await db.favorites.get(`${userId}:${item.entityId}`);
@@ -1321,404 +1748,539 @@ export async function syncProgress(
         if (error) throw error;
       }
 
-      await db.syncOutbox.put({ ...item, syncedAt: nowIso, lastError: null, nextRetryAt: null });
+      // Guard otimista: só marca como sincronizado se nenhuma edição mais recente ocorreu durante o voo HTTP
+      await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
       pushed++;
     } catch (err) {
+      const classified = classifySyncErrorCategory(err);
+      if (classified.category === 'dependency_fk' || classified.category === 'rls_permission') {
+        dependencyFailures++;
+      }
       const nextRetry = new Date(nowMs + computeBackoffMs(item.retryCount)).toISOString();
-      await db.syncOutbox.put({
-        ...item,
-        retryCount: item.retryCount + 1,
-        nextRetryAt: nextRetry,
-        lastError: err instanceof Error ? err.message : 'Erro de sincronização',
+      await recordOutboxItemFailure(item.id, item.version, item.updatedAt, classified.message, nextRetry);
+      errors.push({
+        phase: 'push',
+        entityType: item.entityType,
+        entityId: item.entityId,
+        category: classified.category,
+        code: classified.code,
+        message: classified.message,
       });
     }
   }
 
-  // 2. Pull remote user_progress (progress records + sessions + flashcards + favorites + opt-in notes/journal)
-  const { data: remoteProgData, error: progErr } = await supabase
-    .from('user_progress')
-    .select('entity_type,entity_id,academic_plan_id,payload,version,deleted_at,updated_at')
-    .eq('user_id', userId);
-  if (progErr) throw progErr;
+  // 2. Pull incremental/paginado das 7 tabelas de dados (nunca trunca após 1000 linhas)
+  const existingCursor = options?.fullPull ? null : await getSyncCursor(userId);
+  let maxRemoteUpdatedAt = existingCursor ?? '';
+  let pullErrorsCount = 0;
 
-  const remoteRows = (remoteProgData ?? []) as RemoteProgress[];
-  const local = await allRecords(userId);
-  for (const remote of remoteRows) {
-    const planId = remote.academic_plan_id || OFFICIAL_PLAN_2027_ID;
-    const remoteVer = remote.version ?? 1;
+  const trackCursor = (iso?: string | null) => {
+    if (iso && (!maxRemoteUpdatedAt || iso > maxRemoteUpdatedAt)) {
+      maxRemoteUpdatedAt = iso;
+    }
+  };
 
-    if (
-      remote.entity_type === 'lesson' ||
-      remote.entity_type === 'devotional' ||
-      remote.entity_type === 'assignment' ||
-      remote.entity_type === 'book'
-    ) {
-      const entityType = remote.entity_type as EntityType;
-      const rawEntityId = remote.entity_id.startsWith(`${planId}:`)
-        ? remote.entity_id.slice(planId.length + 1)
-        : remote.entity_id;
-      const key = recordKey(entityType, rawEntityId, userId, planId);
-      const localRow = local.find((r) => r.key === key);
-      const merged = resolveSyncConflict(
-        localRow
-          ? {
-              id: localRow.key,
-              version: localRow.version ?? 1,
-              updatedAt: localRow.updatedAt,
-              deletedAt: localRow.deletedAt,
-            }
-          : undefined,
-        {
-          id: key,
-          version: remoteVer,
-          updatedAt: remote.updated_at,
-          deletedAt: remote.deleted_at ?? null,
-        },
+  if (!isCancelled()) {
+    try {
+      const remoteRows = await fetchAllPaginatedRows<RemoteProgress>(
+        'user_progress',
+        'entity_type,entity_id,academic_plan_id,payload,version,deleted_at,updated_at',
+        userId,
+        existingCursor,
+        isCancelled,
       );
-      if (merged?.winner === 'remote') {
-        await db.records.put({
-          key,
-          scope: userId,
-          academicPlanId: planId,
-          entityType,
-          entityId: rawEntityId,
-          payload: (remote.payload ?? {}) as ProgressPayload,
-          version: remoteVer,
-          deletedAt: remote.deleted_at ?? null,
-          updatedAt: remote.updated_at,
-          syncedAt: nowIso,
-        });
-        pulled++;
-      }
-    } else if (remote.entity_type === 'study_session') {
-      const p = remote.payload as Partial<StudySessionRecord>;
-      if (remote.deleted_at) {
-        await db.studySessions.delete(remote.entity_id);
-      } else if (p.date && typeof p.durationMinutes === 'number') {
-        await db.studySessions.put({
-          id: remote.entity_id,
-          scope: userId,
-          academicPlanId: p.academicPlanId ?? planId,
-          date: p.date,
-          durationMinutes: p.durationMinutes,
-          mode: p.mode ?? 'pomodoro',
-          discipline: p.discipline ?? '',
-          lessonId: p.lessonId,
-          completedAt: p.completedAt ?? remote.updated_at,
-        });
-        pulled++;
-      }
-    } else if (remote.entity_type === 'flashcard') {
-      const p = remote.payload as Partial<FlashcardRecord>;
-      if (remote.deleted_at) {
-        await db.flashcards.delete(remote.entity_id);
-      } else if (p.front && p.back) {
-        const existing = await db.flashcards.get(remote.entity_id);
-        if (!existing || Date.parse(remote.updated_at) > Date.parse(existing.updatedAt)) {
-          await db.flashcards.put({
-            id: remote.entity_id,
-            scope: userId,
-            academicPlanId: p.academicPlanId ?? planId,
-            front: p.front,
-            back: p.back,
-            discipline: p.discipline ?? '',
-            repetitions: Number(p.repetitions ?? 0),
-            intervalDays: Number(p.intervalDays ?? 1),
-            easeFactor: Number(p.easeFactor ?? 2.5),
-            dueDate: p.dueDate ?? nowIso.slice(0, 10),
-            updatedAt: remote.updated_at,
-          });
-          pulled++;
+      const local = await allRecords(userId);
+      for (const remote of remoteRows) {
+        if (isCancelled()) break;
+        trackCursor(remote.updated_at);
+        const planId = remote.academic_plan_id || OFFICIAL_PLAN_2027_ID;
+        const remoteVer = remote.version ?? 1;
+
+        if (
+          remote.entity_type === 'lesson' ||
+          remote.entity_type === 'devotional' ||
+          remote.entity_type === 'assignment' ||
+          remote.entity_type === 'book'
+        ) {
+          const entityType = remote.entity_type as EntityType;
+          const rawEntityId = remote.entity_id.startsWith(`${planId}:`)
+            ? remote.entity_id.slice(planId.length + 1)
+            : remote.entity_id;
+          const key = recordKey(entityType, rawEntityId, userId, planId);
+          const localRow = local.find((r) => r.key === key);
+          const merged = resolveSyncConflict(
+            localRow
+              ? {
+                  id: localRow.key,
+                  version: localRow.version ?? 1,
+                  updatedAt: localRow.updatedAt,
+                  deletedAt: localRow.deletedAt,
+                }
+              : undefined,
+            {
+              id: key,
+              version: remoteVer,
+              updatedAt: remote.updated_at,
+              deletedAt: remote.deleted_at ?? null,
+            },
+          );
+          if (merged?.winner === 'remote') {
+            if (localRow) conflictsResolved++;
+            await db.records.put({
+              key,
+              scope: userId,
+              academicPlanId: planId,
+              entityType,
+              entityId: rawEntityId,
+              payload: (remote.payload ?? {}) as ProgressPayload,
+              version: remoteVer,
+              deletedAt: remote.deleted_at ?? null,
+              updatedAt: remote.updated_at,
+              syncedAt: nowIso,
+            });
+            pulled++;
+          }
+        } else if (remote.entity_type === 'study_session') {
+          const p = remote.payload as Partial<StudySessionRecord>;
+          if (remote.deleted_at) {
+            await db.studySessions.delete(scopedKey(userId, remote.entity_id));
+          } else if (p.date && typeof p.durationMinutes === 'number') {
+            await db.studySessions.put({
+              id: remote.entity_id,
+              scope: userId,
+              academicPlanId: p.academicPlanId ?? planId,
+              date: p.date,
+              durationMinutes: p.durationMinutes,
+              mode: p.mode ?? 'pomodoro',
+              discipline: p.discipline ?? '',
+              lessonId: p.lessonId,
+              completedAt: p.completedAt ?? remote.updated_at,
+            });
+            pulled++;
+          }
+        } else if (remote.entity_type === 'flashcard') {
+          const p = remote.payload as Partial<FlashcardRecord>;
+          if (remote.deleted_at) {
+            await db.flashcards.delete(scopedKey(userId, remote.entity_id));
+          } else if (p.front && p.back) {
+            const existing = await db.flashcards.get(scopedKey(userId, remote.entity_id));
+            if (!existing || Date.parse(remote.updated_at) > Date.parse(existing.updatedAt)) {
+              if (existing) conflictsResolved++;
+              await db.flashcards.put({
+                id: remote.entity_id,
+                scope: userId,
+                academicPlanId: p.academicPlanId ?? planId,
+                front: p.front,
+                back: p.back,
+                discipline: p.discipline ?? '',
+                repetitions: Number(p.repetitions ?? 0),
+                intervalDays: Number(p.intervalDays ?? 1),
+                easeFactor: Number(p.easeFactor ?? 2.5),
+                dueDate: p.dueDate ?? nowIso.slice(0, 10),
+                updatedAt: remote.updated_at,
+              });
+              pulled++;
+            }
+          }
+        } else if (remote.entity_type === 'favorite') {
+          const p = remote.payload as Partial<FavoriteItem>;
+          const key = `${userId}:${remote.entity_id}`;
+          if (remote.deleted_at) {
+            await db.favorites.delete(key);
+          } else if (p.kind && p.targetId) {
+            await db.favorites.put({
+              key: favoriteKey(p.kind, p.targetId, userId),
+              scope: userId,
+              kind: p.kind,
+              targetId: p.targetId,
+              title: p.title ?? '',
+              subtitle: p.subtitle ?? '',
+              createdAt: p.createdAt ?? remote.updated_at,
+            });
+            pulled++;
+          }
+        } else if (remote.entity_type === 'note' && privacy?.allowPrivateNotesSync) {
+          const p = remote.payload as Partial<TheologicalNote>;
+          if (remote.deleted_at) {
+            await db.notes.delete(scopedKey(userId, remote.entity_id));
+          } else if (p.title) {
+            const existing = await db.notes.get(scopedKey(userId, remote.entity_id));
+            if (!existing || Date.parse(remote.updated_at) > Date.parse(existing.updatedAt)) {
+              if (existing) conflictsResolved++;
+              await db.notes.put({
+                id: remote.entity_id,
+                scope: userId,
+                academicPlanId: p.academicPlanId ?? planId,
+                title: p.title,
+                content: p.content ?? '',
+                discipline: p.discipline ?? '',
+                scriptureRef: p.scriptureRef ?? '',
+                tags: Array.isArray(p.tags) ? p.tags : [],
+                linkedEntityId: p.linkedEntityId,
+                favorite: Boolean(p.favorite),
+                updatedAt: remote.updated_at,
+              });
+              pulled++;
+            }
+          }
+        } else if (remote.entity_type === 'devotional_journal' && privacy?.allowJournalSync) {
+          const p = remote.payload as Partial<DevotionalJournalEntry>;
+          if (remote.deleted_at) {
+            await db.journal.delete(scopedKey(userId, remote.entity_id));
+          } else if (p.date) {
+            const existing = await db.journal.get(scopedKey(userId, remote.entity_id));
+            if (!existing || Date.parse(remote.updated_at) > Date.parse(existing.updatedAt)) {
+              if (existing) conflictsResolved++;
+              await db.journal.put({
+                id: remote.entity_id,
+                scope: userId,
+                academicPlanId: p.academicPlanId ?? planId,
+                date: p.date,
+                scripture: p.scripture ?? '',
+                reflection: p.reflection ?? '',
+                prayer: p.prayer ?? '',
+                gratitude: p.gratitude ?? '',
+                privateOnly: Boolean(p.privateOnly),
+                updatedAt: remote.updated_at,
+              });
+              pulled++;
+            }
+          }
         }
       }
-    } else if (remote.entity_type === 'favorite') {
-      const p = remote.payload as Partial<FavoriteItem>;
-      const key = `${userId}:${remote.entity_id}`;
-      if (remote.deleted_at) {
-        await db.favorites.delete(key);
-      } else if (p.kind && p.targetId) {
-        await db.favorites.put({
-          key: favoriteKey(p.kind, p.targetId, userId),
-          scope: userId,
-          kind: p.kind,
-          targetId: p.targetId,
-          title: p.title ?? '',
-          subtitle: p.subtitle ?? '',
-          createdAt: p.createdAt ?? remote.updated_at,
-        });
-        pulled++;
-      }
-    } else if (remote.entity_type === 'note' && privacy?.allowPrivateNotesSync) {
-      const p = remote.payload as Partial<TheologicalNote>;
-      if (remote.deleted_at) {
-        await db.notes.delete(remote.entity_id);
-      } else if (p.title) {
-        const existing = await db.notes.get(remote.entity_id);
-        if (!existing || Date.parse(remote.updated_at) > Date.parse(existing.updatedAt)) {
-          await db.notes.put({
-            id: remote.entity_id,
-            scope: userId,
-            academicPlanId: p.academicPlanId ?? planId,
-            title: p.title,
-            content: p.content ?? '',
-            discipline: p.discipline ?? '',
-            scriptureRef: p.scriptureRef ?? '',
-            tags: Array.isArray(p.tags) ? p.tags : [],
-            linkedEntityId: p.linkedEntityId,
-            favorite: Boolean(p.favorite),
-            updatedAt: remote.updated_at,
-          });
-          pulled++;
-        }
-      }
-    } else if (remote.entity_type === 'devotional_journal' && privacy?.allowJournalSync) {
-      const p = remote.payload as Partial<DevotionalJournalEntry>;
-      if (remote.deleted_at) {
-        await db.journal.delete(remote.entity_id);
-      } else if (p.date) {
-        const existing = await db.journal.get(remote.entity_id);
-        if (!existing || Date.parse(remote.updated_at) > Date.parse(existing.updatedAt)) {
-          await db.journal.put({
-            id: remote.entity_id,
-            scope: userId,
-            academicPlanId: p.academicPlanId ?? planId,
-            date: p.date,
-            scripture: p.scripture ?? '',
-            reflection: p.reflection ?? '',
-            prayer: p.prayer ?? '',
-            gratitude: p.gratitude ?? '',
-            privateOnly: Boolean(p.privateOnly),
-            updatedAt: remote.updated_at,
-          });
-          pulled++;
-        }
-      }
+    } catch (err) {
+      pullErrorsCount++;
+      const classified = classifySyncErrorCategory(err);
+      errors.push({
+        phase: 'pull',
+        entityType: 'user_progress',
+        entityId: userId,
+        category: classified.category,
+        code: classified.code,
+        message: classified.message,
+      });
     }
   }
 
-  // 3. Pull normalized v4 tables with deterministic conflict resolution (version first, then UTC updatedAt)
-  const [plansRes, subjRes, booksRes, sbRes, lessonsRes, assignRes] = await Promise.all([
-    supabase.from('academic_plans').select('*').eq('user_id', userId),
-    supabase.from('subjects').select('*').eq('user_id', userId),
-    supabase.from('books').select('*').eq('user_id', userId),
-    supabase.from('subject_books').select('*').eq('user_id', userId),
-    supabase.from('custom_lessons').select('*').eq('user_id', userId),
-    supabase.from('custom_assignments').select('*').eq('user_id', userId),
-  ]);
+  // 3. Pull normalized v4/v4.5 tables paginated with deterministic conflict resolution
+  const pullTableSafely = async (
+    tableName: string,
+    applyRows: (rows: Array<Record<string, unknown>>) => Promise<void>,
+  ) => {
+    if (isCancelled()) return;
+    try {
+      const rows = await fetchAllPaginatedRows<Record<string, unknown>>(
+        tableName,
+        '*',
+        userId,
+        existingCursor,
+        isCancelled,
+      );
+      await applyRows(rows);
+    } catch (err) {
+      pullErrorsCount++;
+      const classified = classifySyncErrorCategory(err);
+      errors.push({
+        phase: 'pull',
+        entityType: tableName,
+        entityId: userId,
+        category: classified.category,
+        code: classified.code,
+        message: classified.message,
+      });
+    }
+  };
 
-  const tableErrors = [plansRes.error, subjRes.error, booksRes.error, sbRes.error, lessonsRes.error, assignRes.error].filter(
-    Boolean,
-  );
-  if (tableErrors.length > 0) {
-    throw tableErrors[0];
-  }
-
-  if (plansRes.data) {
-    for (const r of plansRes.data) {
-      const existing = await db.academicPlans.get(r.id);
-      const localVersioned = existing && existing.scope === userId ? existing : undefined;
+  await pullTableSafely('academic_plans', async (rows) => {
+    for (const r of rows) {
+      if (isCancelled()) break;
+      const updatedAt = typeof r.updated_at === 'string' ? r.updated_at : nowIso;
+      trackCursor(updatedAt);
+      const id = String(r.id);
+      const existing = await db.academicPlans.get(scopedKey(userId, id));
       const remoteCandidate: AcademicPlanRecord = {
-        id: r.id,
+        id,
         scope: userId,
         year: sanitizePlanYear(r.year),
-        title: r.title,
-        description: r.description ?? '',
-        startDate: r.start_date,
-        endDate: r.end_date,
+        title: String(r.title ?? ''),
+        description: String(r.description ?? ''),
+        startDate: String(r.start_date ?? `${sanitizePlanYear(r.year)}-01-01`),
+        endDate: String(r.end_date ?? `${sanitizePlanYear(r.year)}-12-31`),
         weeklyHoursGoal: Number(r.weekly_hours_goal ?? 7.5),
         weeklyLessonsGoal: Number(r.weekly_lessons_goal ?? 5),
-        origin: r.origin ?? 'empty',
-        sourcePlanId: r.source_plan_id ?? null,
-        status: r.status ?? 'active',
+        origin: (r.origin as AcademicPlanRecord['origin']) ?? 'empty',
+        sourcePlanId: typeof r.source_plan_id === 'string' ? r.source_plan_id : null,
+        status: (r.status as AcademicPlanRecord['status']) ?? 'active',
         includeOfficialDevotionals: Boolean(r.include_official_devotionals),
-        createdAt: r.created_at ?? nowIso,
-        updatedAt: r.updated_at ?? nowIso,
+        createdAt: typeof r.created_at === 'string' ? r.created_at : nowIso,
+        updatedAt,
         version: Number(r.version ?? 1),
-        deletedAt: r.deleted_at ?? null,
+        deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
       };
-      if (resolveSyncConflict(localVersioned, remoteCandidate)?.winner === 'remote') {
+      if (resolveSyncConflict(existing, remoteCandidate)?.winner === 'remote') {
+        if (existing) conflictsResolved++;
         await db.academicPlans.put(remoteCandidate);
         pulled++;
       }
     }
-  }
+  });
 
-  if (subjRes.data) {
-    for (const r of subjRes.data) {
-      const existing = await db.subjects.get(r.id);
-      const localVersioned = existing && existing.scope === userId ? existing : undefined;
+  await pullTableSafely('subjects', async (rows) => {
+    for (const r of rows) {
+      if (isCancelled()) break;
+      const updatedAt = typeof r.updated_at === 'string' ? r.updated_at : nowIso;
+      trackCursor(updatedAt);
+      const id = String(r.id);
+      const existing = await db.subjects.get(scopedKey(userId, id));
       const remoteCandidate: SubjectRecord = {
-        id: r.id,
+        id,
         scope: userId,
-        academicPlanId: r.academic_plan_id,
-        name: r.name,
-        description: r.description ?? '',
-        knowledgeArea: r.knowledge_area ?? '',
-        plannedHours: r.planned_hours ?? null,
-        learningObjectives: r.learning_objectives ?? '',
-        color: r.color ?? '#5275C8',
-        iconKey: r.icon_key ?? 'book',
+        academicPlanId: String(r.academic_plan_id),
+        name: String(r.name ?? ''),
+        description: String(r.description ?? ''),
+        knowledgeArea: String(r.knowledge_area ?? ''),
+        plannedHours: typeof r.planned_hours === 'number' ? r.planned_hours : null,
+        learningObjectives: String(r.learning_objectives ?? ''),
+        color: String(r.color ?? '#5275C8'),
+        iconKey: (typeof r.icon_key === 'string' && r.icon_key ? r.icon_key : 'book') as SubjectRecord['iconKey'],
         sortOrder: Number(r.sort_order ?? 0),
-        origin: r.origin ?? 'custom',
-        officialDisciplineKey: r.official_discipline_key ?? null,
-        status: r.status ?? 'active',
-        createdAt: r.created_at ?? nowIso,
-        updatedAt: r.updated_at ?? nowIso,
+        origin: (r.origin as SubjectRecord['origin']) ?? 'custom',
+        officialDisciplineKey: typeof r.official_discipline_key === 'string' ? r.official_discipline_key : null,
+        status: (r.status as SubjectRecord['status']) ?? 'active',
+        createdAt: typeof r.created_at === 'string' ? r.created_at : nowIso,
+        updatedAt,
         version: Number(r.version ?? 1),
-        deletedAt: r.deleted_at ?? null,
+        deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
       };
-      if (resolveSyncConflict(localVersioned, remoteCandidate)?.winner === 'remote') {
+      if (resolveSyncConflict(existing, remoteCandidate)?.winner === 'remote') {
+        if (existing) conflictsResolved++;
         await db.subjects.put(remoteCandidate);
         pulled++;
       }
     }
-  }
+  });
 
-  if (booksRes.data) {
-    for (const r of booksRes.data) {
-      const existing = await db.customBooks.get(r.id);
-      const localVersioned = existing && existing.scope === userId ? existing : undefined;
+  await pullTableSafely('books', async (rows) => {
+    for (const r of rows) {
+      if (isCancelled()) break;
+      const updatedAt = typeof r.updated_at === 'string' ? r.updated_at : nowIso;
+      trackCursor(updatedAt);
+      const id = String(r.id);
+      const existing = await db.customBooks.get(scopedKey(userId, id));
       const sanitizedFormat = sanitizeBookFormat(r.book_format);
       const remoteCandidate: BookRecord = {
-        id: r.id,
+        id,
         scope: userId,
-        title: r.title,
-        author: r.author,
-        publisher: r.publisher ?? '',
-        edition: r.edition ?? '',
-        publicationYear: r.publication_year ?? null,
-        isbn: r.isbn ?? '',
-        totalPages: r.total_pages ?? null,
-        language: r.language ?? 'Português',
-        category: r.category ?? '',
+        title: String(r.title ?? ''),
+        author: String(r.author ?? ''),
+        publisher: String(r.publisher ?? ''),
+        edition: String(r.edition ?? ''),
+        publicationYear: typeof r.publication_year === 'number' ? r.publication_year : null,
+        isbn: String(r.isbn ?? ''),
+        totalPages: typeof r.total_pages === 'number' ? r.total_pages : null,
+        language: String(r.language ?? 'Português'),
+        category: String(r.category ?? ''),
         format: sanitizedFormat,
-        formats: mapRemoteBookFormatToLibraryFormats(sanitizedFormat, localVersioned?.formats),
-        kindleStatus: localVersioned?.kindleStatus ?? '',
-        physicalNote: localVersioned?.physicalNote ?? '',
-        technicalMetadata: localVersioned?.technicalMetadata ?? {},
-        description: r.description ?? '',
-        coverUrl: r.cover_url ?? '',
-        referenceUrl: r.reference_url ?? '',
-        notes: r.notes ?? '',
-        chapters: Array.isArray(r.chapters) ? r.chapters : [],
+        formats: mapRemoteBookFormatToLibraryFormats(sanitizedFormat, existing?.formats),
+        kindleStatus: existing?.kindleStatus ?? '',
+        physicalNote: existing?.physicalNote ?? '',
+        technicalMetadata: existing?.technicalMetadata ?? {},
+        description: String(r.description ?? ''),
+        coverUrl: String(r.cover_url ?? ''),
+        referenceUrl: String(r.reference_url ?? ''),
+        notes: String(r.notes ?? ''),
+        chapters: Array.isArray(r.chapters) ? (r.chapters as BookRecord['chapters']) : [],
         readingStatus: sanitizeReadingStatus(r.reading_status),
-        pagesRead: r.pages_read ?? null,
+        pagesRead: typeof r.pages_read === 'number' ? r.pages_read : null,
         chaptersCompleted: Number(r.chapters_completed ?? 0),
-        startedAt: r.started_at ?? null,
-        completedAt: r.completed_at ?? null,
-        readingHistory: Array.isArray(r.reading_history) ? r.reading_history : [],
+        startedAt: typeof r.started_at === 'string' ? r.started_at : null,
+        completedAt: typeof r.completed_at === 'string' ? r.completed_at : null,
+        readingHistory: Array.isArray(r.reading_history)
+          ? (r.reading_history as BookRecord['readingHistory'])
+          : [],
         favorite: Boolean(r.favorite),
         archived: Boolean(r.archived),
-        origin: r.origin ?? 'custom',
-        officialBookId: r.official_book_id ?? null,
-        createdAt: r.created_at ?? nowIso,
-        updatedAt: r.updated_at ?? nowIso,
+        origin: (r.origin as BookRecord['origin']) ?? 'custom',
+        officialBookId: typeof r.official_book_id === 'string' ? r.official_book_id : null,
+        createdAt: typeof r.created_at === 'string' ? r.created_at : nowIso,
+        updatedAt,
         version: Number(r.version ?? 1),
-        deletedAt: r.deleted_at ?? null,
+        deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
       };
-      if (resolveSyncConflict(localVersioned, remoteCandidate)?.winner === 'remote') {
+      if (resolveSyncConflict(existing, remoteCandidate)?.winner === 'remote') {
+        if (existing) conflictsResolved++;
         await db.customBooks.put(remoteCandidate);
         pulled++;
       }
     }
-  }
+  });
 
-  if (sbRes.data) {
-    for (const r of sbRes.data) {
-      const existing = await db.subjectBooks.get(r.id);
-      const localVersioned = existing && existing.scope === userId ? existing : undefined;
+  await pullTableSafely('subject_books', async (rows) => {
+    for (const r of rows) {
+      if (isCancelled()) break;
+      const updatedAt = typeof r.updated_at === 'string' ? r.updated_at : nowIso;
+      trackCursor(updatedAt);
+      const id = String(r.id);
+      const existing = await db.subjectBooks.get(scopedKey(userId, id));
       const remoteCandidate: SubjectBookCrossRef = {
-        id: r.id,
+        id,
         scope: userId,
-        academicPlanId: r.academic_plan_id,
-        subjectId: r.subject_id,
-        bookId: r.book_id,
+        academicPlanId: String(r.academic_plan_id),
+        subjectId: String(r.subject_id),
+        bookId: String(r.book_id),
         readingOrder: Number(r.reading_order ?? 1),
         priority: sanitizeSubjectBookPriority(r.priority),
         readingType: sanitizeSubjectBookReadingType(r.reading_type),
-        prescribedChapters: r.prescribed_chapters ?? '',
-        prescribedPages: r.prescribed_pages ?? '',
-        dueDate: r.due_date ?? '',
-        academicNotes: r.academic_notes ?? '',
-        readingGoal: r.reading_goal ?? '',
+        prescribedChapters: String(r.prescribed_chapters ?? ''),
+        prescribedPages: String(r.prescribed_pages ?? ''),
+        dueDate: typeof r.due_date === 'string' ? r.due_date : '',
+        academicNotes: String(r.academic_notes ?? ''),
+        readingGoal: String(r.reading_goal ?? ''),
         prescribedCompleted: Boolean(r.prescribed_completed),
         prescribedProgressPercent: sanitizePercent(r.prescribed_progress_percent),
-        createdAt: r.created_at ?? nowIso,
-        updatedAt: r.updated_at ?? nowIso,
+        createdAt: typeof r.created_at === 'string' ? r.created_at : nowIso,
+        updatedAt,
         version: Number(r.version ?? 1),
-        deletedAt: r.deleted_at ?? null,
+        deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
       };
-      if (resolveSyncConflict(localVersioned, remoteCandidate)?.winner === 'remote') {
+      if (resolveSyncConflict(existing, remoteCandidate)?.winner === 'remote') {
+        if (existing) conflictsResolved++;
         await db.subjectBooks.put(remoteCandidate);
         pulled++;
       }
     }
-  }
+  });
 
-  if (lessonsRes.data) {
-    for (const r of lessonsRes.data) {
-      const existing = await db.customLessons.get(r.id);
-      const localVersioned = existing && existing.scope === userId ? existing : undefined;
+  await pullTableSafely('custom_lessons', async (rows) => {
+    for (const r of rows) {
+      if (isCancelled()) break;
+      const updatedAt = typeof r.updated_at === 'string' ? r.updated_at : nowIso;
+      trackCursor(updatedAt);
+      const id = String(r.id);
+      const existing = await db.customLessons.get(scopedKey(userId, id));
       const remoteCandidate: CustomLessonRecord = {
-        id: r.id,
+        id,
         scope: userId,
-        academicPlanId: r.academic_plan_id,
-        subjectId: r.subject_id,
-        disciplineName: r.discipline_name ?? '',
-        title: r.title,
-        date: r.lesson_date ?? '',
-        timeSlot: r.time_slot ?? '19:30–21:00',
+        academicPlanId: String(r.academic_plan_id),
+        subjectId: String(r.subject_id),
+        disciplineName: String(r.discipline_name ?? ''),
+        title: String(r.title ?? ''),
+        date: typeof r.lesson_date === 'string' ? r.lesson_date : '',
+        timeSlot: String(r.time_slot ?? '19:30–21:00'),
         durationMinutes: sanitizeDurationMinutes(r.duration_minutes),
         lessonType: sanitizeLessonType(r.lesson_type),
-        description: r.description ?? '',
-        objectives: r.objectives ?? '',
-        scriptureRef: r.scripture_ref ?? '',
-        linkedBookIds: Array.isArray(r.linked_book_ids) ? r.linked_book_ids : [],
-        prescribedReading: r.prescribed_reading ?? '',
-        activities: r.activities ?? '',
-        exercises: r.exercises ?? '',
-        guidingQuestion: r.guiding_question ?? '',
+        description: String(r.description ?? ''),
+        objectives: String(r.objectives ?? ''),
+        scriptureRef: String(r.scripture_ref ?? ''),
+        linkedBookIds: Array.isArray(r.linked_book_ids) ? (r.linked_book_ids as string[]) : [],
+        prescribedReading: String(r.prescribed_reading ?? ''),
+        activities: String(r.activities ?? ''),
+        exercises: String(r.exercises ?? ''),
+        guidingQuestion: String(r.guiding_question ?? ''),
         archived: Boolean(r.archived),
         origin: r.origin === 'official_copy' ? 'official_copy' : 'custom',
-        createdAt: r.created_at ?? nowIso,
-        updatedAt: r.updated_at ?? nowIso,
+        createdAt: typeof r.created_at === 'string' ? r.created_at : nowIso,
+        updatedAt,
         version: Number(r.version ?? 1),
-        deletedAt: r.deleted_at ?? null,
+        deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
       };
-      if (resolveSyncConflict(localVersioned, remoteCandidate)?.winner === 'remote') {
+      if (resolveSyncConflict(existing, remoteCandidate)?.winner === 'remote') {
+        if (existing) conflictsResolved++;
         await db.customLessons.put(remoteCandidate);
         pulled++;
       }
     }
-  }
+  });
 
-  if (assignRes.data) {
-    for (const r of assignRes.data) {
-      const existing = await db.customAssignments.get(r.id);
-      const localVersioned = existing && existing.scope === userId ? existing : undefined;
+  await pullTableSafely('custom_assignments', async (rows) => {
+    for (const r of rows) {
+      if (isCancelled()) break;
+      const updatedAt = typeof r.updated_at === 'string' ? r.updated_at : nowIso;
+      trackCursor(updatedAt);
+      const id = String(r.id);
+      const existing = await db.customAssignments.get(scopedKey(userId, id));
       const remoteCandidate: CustomAssignmentRecord = {
-        id: r.id,
+        id,
         scope: userId,
-        academicPlanId: r.academic_plan_id,
-        subjectId: r.subject_id,
-        disciplineName: r.discipline_name ?? '',
-        title: r.title,
-        date: r.due_date ?? '',
-        weight: r.weight ?? '',
-        description: r.description ?? '',
+        academicPlanId: String(r.academic_plan_id),
+        subjectId: String(r.subject_id),
+        disciplineName: String(r.discipline_name ?? ''),
+        title: String(r.title ?? ''),
+        date: typeof r.due_date === 'string' ? r.due_date : '',
+        weight: String(r.weight ?? ''),
+        description: String(r.description ?? ''),
         archived: Boolean(r.archived),
-        createdAt: r.created_at ?? nowIso,
-        updatedAt: r.updated_at ?? nowIso,
+        createdAt: typeof r.created_at === 'string' ? r.created_at : nowIso,
+        updatedAt,
         version: Number(r.version ?? 1),
-        deletedAt: r.deleted_at ?? null,
+        deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
       };
-      if (resolveSyncConflict(localVersioned, remoteCandidate)?.winner === 'remote') {
+      if (resolveSyncConflict(existing, remoteCandidate)?.winner === 'remote') {
+        if (existing) conflictsResolved++;
         await db.customAssignments.put(remoteCandidate);
         pulled++;
       }
     }
+  });
+
+  // Só avança o cursor incremental se TODOS os pulls tiveram sucesso e a execução não foi cancelada
+  if (!isCancelled() && pullErrorsCount === 0 && maxRemoteUpdatedAt) {
+    await setSyncCursor(userId, maxRemoteUpdatedAt);
   }
 
-  const remaining = (await db.syncOutbox.where('scope').equals(userId).toArray()).filter((i) => !i.syncedAt).length;
-  return { pulled, pushed, pendingRemaining: remaining, profilePatch };
+  // Reauditoria honesta do Outbox pós-execução
+  const outboxAudit = await inspectOutboxAudit(userId, privacy);
+  const failedCount = errors.length;
+  const pendingEligible = outboxAudit.eligibleNowCount;
+  const awaitingRetry = outboxAudit.awaitingRetryCount;
+  const pendingRemaining = pendingEligible + awaitingRetry;
+
+  if (isCancelled()) {
+    return {
+      status: 'cancelled',
+      completedFullSync: false,
+      pushed,
+      pulled,
+      pendingRemaining,
+      pendingEligible,
+      awaitingRetry,
+      failedCount,
+      privateLocalOnlyCount: outboxAudit.privateLocalOnlyCount,
+      conflictsResolved,
+      dependencyFailures,
+      errors,
+      earliestNextRetryAt: null,
+      profilePatch,
+      outboxAudit,
+      completedAt: new Date().toISOString(),
+    };
+  }
+
+  const outcome = computeSyncExecutionStatus({
+    pushed,
+    pulled,
+    pendingEligible,
+    awaitingRetry,
+    failedCount,
+    pullErrorsCount,
+  });
+
+  return {
+    status: outcome.status,
+    completedFullSync: outcome.completedFullSync,
+    pushed,
+    pulled,
+    pendingRemaining,
+    pendingEligible,
+    awaitingRetry,
+    failedCount,
+    privateLocalOnlyCount: outboxAudit.privateLocalOnlyCount,
+    conflictsResolved,
+    dependencyFailures,
+    errors,
+    earliestNextRetryAt: outboxAudit.earliestNextRetryAt,
+    profilePatch,
+    outboxAudit,
+    completedAt: new Date().toISOString(),
+  };
 }

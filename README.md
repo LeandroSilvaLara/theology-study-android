@@ -1,10 +1,10 @@
-# Plano Teológico — Plataforma Web & Android Nativo (v4.2)
+# Plano Teológico — Plataforma Web & Android Nativo (v4.5)
 
 Plataforma offline-first de planejamento e acompanhamento teológico multi-ano, preservando integralmente o currículo oficial **Plano Teológico 2027** (`planData.json`) em duas entregas nativas de primeira classe:
 
-- **Web / PWA**: React 19 + TypeScript + Vite + Tailwind CSS + Dexie (IndexedDB v3) + Design System 4.1.
-- **Android Nativo (`/android`)**: Kotlin + Jetpack Compose + Material 3 + Clean Architecture (17 módulos Gradle) + Room v4 (migrações não-destrutivas) + Hilt + WorkManager + Glance Widget + Android Credential Manager (**zero WebView / zero Capacitor**).
-- **Nuvem & Autenticação Real (Opcional)**: Supabase Auth (Google OAuth PKCE na Web + Google ID Token com nonce SHA-256 no Android) + PostgreSQL v4 com chaves compostas `(user_id, id)` e `FORCE ROW LEVEL SECURITY`.
+- **Web / PWA**: React 19 + TypeScript + Vite + Tailwind CSS + Dexie (IndexedDB v6 com chaves compostas `[scope+id]` multiusuário) + `SyncCoordinator` *single-flight* + Design System 4.1/4.5.
+- **Android Nativo (`/android`)**: Kotlin + Jetpack Compose + Material 3 + Clean Architecture (17 módulos Gradle) + Room v5 (migrações não-destrutivas `MIGRATION_1_2` → `MIGRATION_4_5`) + `Mutex` single-flight + `CloudSyncState.Partial` + Hilt + WorkManager + Glance Widget + Android Credential Manager (**zero WebView / zero Capacitor**).
+- **Nuvem & Autenticação Real (Opcional)**: Supabase Auth (Google OAuth PKCE S256 estratégia única na Web + Google ID Token com nonce SHA-256 no Android) + PostgreSQL v5 (8 tabelas com chaves compostas `(user_id, id)` e `FORCE ROW LEVEL SECURITY`).
 
 > Para o passo a passo voltado ao estudante (sem termos técnicos), leia [`docs/GUIA_DO_USUARIO.md`](docs/GUIA_DO_USUARIO.md).
 
@@ -40,7 +40,7 @@ Sem variáveis de nuvem preenchidas, a aplicação funciona integralmente em mod
 
 ```bash
 node scripts/validate-plan-data.mjs
-npx --yes tsx --test src/lib/studyEngines.test.ts src/lib/planEngine.test.ts src/lib/syncContract.test.ts scripts/verify-android-project.test.ts
+npx --yes tsx --test src/lib/studyEngines.test.ts src/lib/planEngine.test.ts src/lib/syncContract.test.ts src/lib/syncCoordinator.test.ts scripts/verify-android-project.test.ts
 npm run lint
 npm run build
 ```
@@ -79,8 +79,10 @@ Para injetar a configuração pública de nuvem e Google Login no build (de modo
 
 - [`docs/GUIA_DO_USUARIO.md`](docs/GUIA_DO_USUARIO.md) — Guia simples em português para o usuário final
 - [`docs/GOOGLE_AUTH_SETUP.md`](docs/GOOGLE_AUTH_SETUP.md) — Configuração oficial de Google OAuth, Android Credential Manager (SHA-1) e build-time secrets
-- [`docs/SYNC_ARCHITECTURE.md`](docs/SYNC_ARCHITECTURE.md) — Sincronização bidirecional Web ↔ Android, Outbox, conflitos e privacidade
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Arquitetura modular Web + Android + PostgreSQL v4
+- [`docs/SYNC_ARCHITECTURE.md`](docs/SYNC_ARCHITECTURE.md) — Sincronização bidirecional Web ↔ Android 4.5, `SyncCoordinator`, Outbox, conflitos e privacidade
+- [`docs/CLOUD_SYNC_TROUBLESHOOTING.md`](docs/CLOUD_SYNC_TROUBLESHOOTING.md) — Guia de diagnóstico OAuth PKCE, 347 obras seed, sincronização parcial e RLS
+- [`docs/DATABASE_MIGRATIONS.md`](docs/DATABASE_MIGRATIONS.md) — Migrações não-destrutivas Dexie v6, Room v5 e PostgreSQL v5
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Arquitetura modular Web + Android + PostgreSQL v5
 - [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) — Relatório factual de testes automatizados e E2E
 - [`docs/REQUIREMENTS_TRACEABILITY.md`](docs/REQUIREMENTS_TRACEABILITY.md) — Matriz de rastreabilidade
 - [`docs/RELEASE_READINESS.md`](docs/RELEASE_READINESS.md) — Prontidão de lançamento e limitações de ambiente

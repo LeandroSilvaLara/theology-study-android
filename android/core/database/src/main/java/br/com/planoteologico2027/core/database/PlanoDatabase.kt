@@ -68,7 +68,7 @@ import br.com.planoteologico2027.core.database.entity.WeeklyGridEntity
         CustomLessonEntity::class,
         CustomAssignmentEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class PlanoDatabase : RoomDatabase() {

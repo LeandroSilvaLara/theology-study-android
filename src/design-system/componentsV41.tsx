@@ -11,9 +11,12 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   CloudOff,
   Copy,
+  Download,
   Edit3,
   ExternalLink,
   Link2,
@@ -25,6 +28,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   WifiOff,
 } from 'lucide-react';
 import {
@@ -43,6 +47,7 @@ import type {
   AcademicPlanRecord,
   BookFormat,
   BookReadingStatus,
+  OutboxAuditSummary,
   SubjectBookCrossRef,
   SubjectBookPriority,
   SubjectBookReadingType,
@@ -56,6 +61,7 @@ import {
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
   type GuestMigrationSummary,
+  type SyncExecutionResult,
 } from '../lib/supabase';
 import {
   detectDuplicateBooks,
@@ -530,7 +536,7 @@ export function TheologyAuthWelcomeModal({
 }
 
 // ============================================================================
-// 3. TheologySyncStatus (RF02 — Interactive Cloud Indicator with 8 states)
+// 3. TheologySyncStatus (RF02 / v4.5 — Interactive Cloud Indicator with 9 states)
 // ============================================================================
 export function TheologySyncStatus({
   state,
@@ -570,10 +576,16 @@ export function TheologySyncStatus({
       icon: <Loader2 size={14} className="ds-spin" />,
     },
     synced: {
-      label: 'Sincronizado',
+      label: 'Tudo atualizado',
       color: 'var(--ds-devotional)',
       bg: 'var(--ds-devotional-subtle)',
       icon: <CheckCircle2 size={14} />,
+    },
+    partial: {
+      label: pendingCount > 0 ? `Parcial (${pendingCount})` : 'Sync parcial',
+      color: 'var(--ds-assessment)',
+      bg: 'var(--ds-assessment-subtle)',
+      icon: <AlertTriangle size={14} />,
     },
     offline: {
       label: 'Sem internet',
@@ -617,8 +629,34 @@ export function TheologySyncStatus({
   );
 }
 
+const SYNC_ENTITY_LABELS: Record<string, string> = {
+  user_profiles: 'Perfil da conta',
+  academic_plan: 'Planos acadêmicos',
+  academic_plans: 'Planos acadêmicos',
+  subject: 'Disciplinas',
+  subjects: 'Disciplinas',
+  book: 'Biblioteca pessoal',
+  books: 'Biblioteca pessoal',
+  subject_book: 'Leituras vinculadas',
+  subject_books: 'Leituras vinculadas',
+  custom_lesson: 'Aulas personalizadas',
+  custom_lessons: 'Aulas personalizadas',
+  custom_assignment: 'Avaliações personalizadas',
+  custom_assignments: 'Avaliações personalizadas',
+  lesson_progress: 'Progresso de aulas',
+  devotional_progress: 'Progresso de devocionais',
+  assignment_progress: 'Progresso de avaliações',
+  book_progress: 'Progresso de leituras',
+  study_session: 'Sessões de estudo',
+  flashcard: 'Flashcards',
+  note: 'Caderno teológico',
+  devotional_journal: 'Diário devocional',
+  favorite: 'Favoritos',
+  user_progress: 'Progresso geral',
+};
+
 // ============================================================================
-// 4. TheologySyncDialog (RF02 — Interactive Cloud Sync & Privacy Manager)
+// 4. TheologySyncDialog (RF02 / v4.5 — Central de Sincronização Completa)
 // ============================================================================
 export function TheologySyncDialog({
   open,
@@ -630,6 +668,9 @@ export function TheologySyncDialog({
   pendingCount,
   lastSyncedAt,
   syncError,
+  syncMessage,
+  lastSyncReport,
+  outboxAudit,
   prefs,
   authLoading,
   guestMigration,
@@ -637,6 +678,9 @@ export function TheologySyncDialog({
   onSwitchAccount,
   onSignOut,
   onSyncNow,
+  onRetryNow,
+  onExportBackup,
+  onRestoreBackup,
   onMigrateGuest,
   onUpdatePrefs,
 }: {
@@ -649,6 +693,9 @@ export function TheologySyncDialog({
   pendingCount: number;
   lastSyncedAt: string | null | undefined;
   syncError: string;
+  syncMessage?: string;
+  lastSyncReport?: SyncExecutionResult | null;
+  outboxAudit?: OutboxAuditSummary | null;
   prefs: UserWebPreferences;
   authLoading: boolean;
   guestMigration: GuestMigrationSummary | null;
@@ -656,15 +703,21 @@ export function TheologySyncDialog({
   onSwitchAccount: () => void;
   onSignOut: () => void;
   onSyncNow: () => void;
+  onRetryNow?: () => void;
+  onExportBackup?: () => void;
+  onRestoreBackup?: (file?: File) => void;
   onMigrateGuest: (strategy: 'merge' | 'keep_remote_only') => void;
   onUpdatePrefs: (patch: Partial<UserWebPreferences>) => void;
 }) {
+  const [showDetails, setShowDetails] = useState(false);
+
   const statusLabels: Record<CloudSyncVisualState, string> = {
-    unconfigured: 'Configuração do servidor indisponível',
+    unconfigured: 'Configuração indisponível',
     local: 'Modo local (sem conta conectada)',
-    connected: 'Conta Google conectada',
+    connected: 'Conectado à nuvem',
     syncing: 'Sincronizando alterações…',
-    synced: 'Sincronizado com sucesso',
+    synced: 'Tudo atualizado',
+    partial: 'Sincronização parcial',
     offline: 'Sem internet (fila offline ativa)',
     pending: `Alterações pendentes (${pendingCount})`,
     error: 'Erro de sincronização',
@@ -678,129 +731,331 @@ export function TheologySyncDialog({
         hour: '2-digit',
         minute: '2-digit',
       }).format(new Date(lastSyncedAt))
-    : 'Nunca sincronizado';
+    : 'Nenhuma sincronização completa';
+
+  const formattedNextRetry =
+    outboxAudit?.earliestNextRetryAt
+      ? new Intl.DateTimeFormat('pt-BR', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }).format(new Date(outboxAudit.earliestNextRetryAt))
+      : null;
+
+  const privateLocalCount =
+    outboxAudit?.privateLocalOnlyCount ?? lastSyncReport?.privateLocalOnlyCount ?? 0;
+  const erroredCount = Math.max(
+    lastSyncReport?.failedCount ?? 0,
+    outboxAudit?.erroredCount ?? 0,
+  );
+  const awaitingRetryCount = outboxAudit?.awaitingRetryCount ?? lastSyncReport?.awaitingRetry ?? 0;
+  const needsRetryAction =
+    Boolean(user) &&
+    (state === 'error' || state === 'partial' || erroredCount > 0 || awaitingRetryCount > 0);
 
   return (
     <TheologyDialog
       open={open}
       onClose={onClose}
-      title="Sincronização em Nuvem & Conta Google"
-      width={620}
+      title="Central de Sincronização & Conta Google"
+      width={660}
     >
       <div className="th-stack-md" data-testid="cloud-sync-dialog">
-        {/* Status Summary Banner */}
+        {/* 1. Minha conta Google */}
+        <div className="th-stack-xs">
+          <span className="th-eyebrow">MINHA CONTA GOOGLE</span>
+          {user ? (
+            <div
+              className="th-between"
+              style={{
+                padding: '12px 14px',
+                borderRadius: 12,
+                border: '1px solid var(--ds-border-subtle)',
+                background: 'var(--ds-surface)',
+                flexWrap: 'wrap',
+                gap: 10,
+              }}
+            >
+              <div className="th-row" style={{ gap: 10 }}>
+                {user.avatarUrl ? (
+                  <img
+                    src={user.avatarUrl}
+                    alt={user.fullName}
+                    referrerPolicy="no-referrer"
+                    style={{ width: 42, height: 42, borderRadius: '50%', objectFit: 'cover' }}
+                  />
+                ) : (
+                  <TheologyAvatar initials={user.fullName} size={42} />
+                )}
+                <div>
+                  <div className="th-row" style={{ gap: 6 }}>
+                    <strong className="t-title-sm">{user.fullName}</strong>
+                    <TheologyBadge tone="success">Conectada</TheologyBadge>
+                  </div>
+                  <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                    {user.email}
+                  </span>
+                </div>
+              </div>
+              <div className="th-row-wrap" style={{ gap: 8 }}>
+                {!isEmbeddedInIframe() && (
+                  <TheologyOutlinedButton size="sm" onClick={onSwitchAccount}>
+                    Trocar conta
+                  </TheologyOutlinedButton>
+                )}
+                <TheologyOutlinedButton size="sm" icon={<LogOut size={14} />} onClick={onSignOut}>
+                  Desconectar
+                </TheologyOutlinedButton>
+              </div>
+            </div>
+          ) : (
+            <div
+              style={{
+                padding: '14px 16px',
+                borderRadius: 12,
+                border: '1px solid var(--ds-border-subtle)',
+                background: 'var(--ds-surface)',
+              }}
+              className="th-stack-sm"
+            >
+              <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                {cloudConfigured
+                  ? 'Conecte sua conta Google para sincronizar planos acadêmicos, disciplinas, biblioteca pessoal, aulas, progresso e metas entre dispositivos.'
+                  : 'O servidor Supabase ainda não foi configurado neste ambiente. Seus dados continuam salvos com segurança no IndexedDB local.'}
+              </p>
+              {cloudConfigured && isEmbeddedInIframe() ? (
+                <TheologyExternalBrowserAuthNotice />
+              ) : null}
+              <div className="th-row-wrap" style={{ gap: 8 }}>
+                {!(cloudConfigured && isEmbeddedInIframe()) && (
+                  <TheologyGoogleSignInButton
+                    label="Entrar com Google"
+                    loading={authLoading}
+                    onClick={onSignInGoogle}
+                  />
+                )}
+                <TheologyOutlinedButton size="sm" onClick={onClose}>
+                  Continuar offline
+                </TheologyOutlinedButton>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 2. Status da sincronização & Métricas honestas */}
         <div
           style={{
             padding: '14px 16px',
             borderRadius: 12,
             background: 'var(--ds-canvas)',
             border: '1px solid var(--ds-border)',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-            gap: 12,
           }}
+          className="th-stack-sm"
         >
-          <div>
-            <span className="th-eyebrow">STATUS DA CONEXÃO</span>
-            <p className="t-title-sm" style={{ marginTop: 4 }}>
-              {statusLabels[state]}
-            </p>
-            <p className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
-              Rede: {isOnline ? 'Online' : 'Sem conexão'}
-            </p>
+          <div className="th-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <div>
+              <span className="th-eyebrow">STATUS DA SINCRONIZAÇÃO</span>
+              <p className="t-title-sm" style={{ marginTop: 4 }} data-testid="sync-dialog-status-label">
+                {statusLabels[state]}
+              </p>
+              <p className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
+                Rede: {isOnline ? 'Online' : 'Sem conexão'} · Última sincronização completa:{' '}
+                <strong className="tabular-nums">{formattedLastSync}</strong>
+              </p>
+            </div>
+            <div className="th-row-wrap" style={{ gap: 8 }}>
+              {user && (
+                <TheologyButton
+                  size="sm"
+                  icon={<RefreshCw size={14} />}
+                  disabled={state === 'syncing' || !isOnline}
+                  onClick={onSyncNow}
+                  data-testid="sync-now-btn"
+                >
+                  Sincronizar agora
+                </TheologyButton>
+              )}
+              {needsRetryAction && onRetryNow && (
+                <TheologyOutlinedButton
+                  size="sm"
+                  icon={<RefreshCw size={14} />}
+                  disabled={state === 'syncing' || !isOnline}
+                  onClick={onRetryNow}
+                  data-testid="sync-retry-btn"
+                >
+                  Tentar novamente
+                </TheologyOutlinedButton>
+              )}
+            </div>
           </div>
-          <div>
-            <span className="th-eyebrow">ÚLTIMA SINCRONIZAÇÃO</span>
-            <p className="t-title-sm tabular-nums" style={{ marginTop: 4 }}>
-              {formattedLastSync}
-            </p>
-            <p className="t-body-sm tabular-nums" style={{ color: 'var(--ds-text-muted)' }}>
-              Alterações pendentes: <strong>{pendingCount}</strong>
-            </p>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+              gap: 8,
+              paddingTop: 6,
+            }}
+          >
+            <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--ds-surface)', border: '1px solid var(--ds-border-subtle)' }}>
+              <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Enviados</span>
+              <strong className="t-title-sm tabular-nums" style={{ display: 'block' }}>
+                {lastSyncReport?.pushed ?? 0}
+              </strong>
+            </div>
+            <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--ds-surface)', border: '1px solid var(--ds-border-subtle)' }}>
+              <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Recebidos</span>
+              <strong className="t-title-sm tabular-nums" style={{ display: 'block' }}>
+                {lastSyncReport?.pulled ?? 0}
+              </strong>
+            </div>
+            <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--ds-surface)', border: '1px solid var(--ds-border-subtle)' }}>
+              <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Pendentes</span>
+              <strong className="t-title-sm tabular-nums" style={{ display: 'block' }} data-testid="sync-dialog-pending-count">
+                {pendingCount}
+              </strong>
+            </div>
+            <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--ds-surface)', border: '1px solid var(--ds-border-subtle)' }}>
+              <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Erros</span>
+              <strong
+                className="t-title-sm tabular-nums"
+                style={{ display: 'block', color: erroredCount > 0 ? 'var(--ds-error)' : undefined }}
+              >
+                {erroredCount}
+              </strong>
+            </div>
+            <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--ds-surface)', border: '1px solid var(--ds-border-subtle)' }}>
+              <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>Privados locais</span>
+              <strong className="t-title-sm tabular-nums" style={{ display: 'block' }}>
+                {privateLocalCount}
+              </strong>
+            </div>
           </div>
+
+          {syncMessage && !syncError && (
+            <p
+              className="t-body-sm"
+              style={{
+                color: state === 'partial' ? 'var(--ds-assessment)' : 'var(--ds-text-secondary)',
+              }}
+            >
+              {syncMessage}
+            </p>
+          )}
         </div>
 
-        {/* Account Section */}
-        {user ? (
-          <div
+        {/* 3. Detalhes expansíveis da fila Outbox & erros */}
+        <div
+          style={{
+            borderRadius: 12,
+            border: '1px solid var(--ds-border-subtle)',
+            background: 'var(--ds-surface)',
+            overflow: 'hidden',
+          }}
+        >
+          <button
+            type="button"
+            data-testid="sync-details-toggle"
+            onClick={() => setShowDetails(prev => !prev)}
             className="th-between"
             style={{
-              padding: '12px 14px',
-              borderRadius: 12,
-              border: '1px solid var(--ds-border-subtle)',
-              background: 'var(--ds-surface)',
-              flexWrap: 'wrap',
-              gap: 10,
+              width: '100%',
+              padding: '10px 14px',
+              background: 'transparent',
+              border: 0,
+              cursor: 'pointer',
+              color: 'var(--ds-text-primary)',
             }}
           >
-            <div className="th-row" style={{ gap: 10 }}>
-              {user.avatarUrl ? (
-                <img
-                  src={user.avatarUrl}
-                  alt={user.fullName}
-                  referrerPolicy="no-referrer"
-                  style={{ width: 40, height: 40, borderRadius: '50%', objectFit: 'cover' }}
-                />
-              ) : (
-                <TheologyAvatar initials={user.fullName} size={40} />
-              )}
-              <div>
-                <strong className="t-title-sm" style={{ display: 'block' }}>
-                  {user.fullName}
-                </strong>
-                <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
-                  {user.email}
-                </span>
-              </div>
-            </div>
-            <div className="th-row" style={{ gap: 8 }}>
-              <TheologyButton
-                size="sm"
-                icon={<RefreshCw size={14} />}
-                disabled={state === 'syncing' || !isOnline}
-                onClick={onSyncNow}
-              >
-                Sincronizar agora
-              </TheologyButton>
-              <TheologyOutlinedButton size="sm" icon={<LogOut size={14} />} onClick={onSignOut}>
-                Desconectar
-              </TheologyOutlinedButton>
-            </div>
-          </div>
-        ) : (
-          <div
-            style={{
-              padding: '14px 16px',
-              borderRadius: 12,
-              border: '1px solid var(--ds-border-subtle)',
-              background: 'var(--ds-surface)',
-            }}
-            className="th-stack-sm"
-          >
-            <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
-              {cloudConfigured
-                ? 'Conecte sua conta Google para sincronizar planos acadêmicos, disciplinas, biblioteca pessoal, aulas, progresso e metas entre dispositivos.'
-                : 'O servidor Supabase ainda não foi configurado neste ambiente. Seus dados continuam salvos com segurança no IndexedDB local.'}
-            </p>
-            {cloudConfigured && isEmbeddedInIframe() ? (
-              <TheologyExternalBrowserAuthNotice />
-            ) : null}
-            <div className="th-row-wrap" style={{ gap: 8 }}>
-              {!(cloudConfigured && isEmbeddedInIframe()) && (
-                <TheologyGoogleSignInButton
-                  label="Conectar conta Google"
-                  loading={authLoading}
-                  onClick={onSignInGoogle}
-                />
-              )}
-              <TheologyOutlinedButton size="sm" onClick={onClose}>
-                Continuar offline
-              </TheologyOutlinedButton>
-            </div>
-          </div>
-        )}
+            <span className="t-label-lg">Visualizar detalhes da fila e integridade</span>
+            {showDetails ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
 
-        {/* Guest-to-Account Migration Prompt when local offline data exists */}
+          {showDetails && (
+            <div
+              data-testid="sync-details-panel"
+              className="th-stack-sm"
+              style={{ padding: '0 14px 14px', borderTop: '1px solid var(--ds-border-subtle)', paddingTop: 12 }}
+            >
+              <div className="ds-grid-2" style={{ gap: 8 }}>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Registros pessoais pendentes:{' '}
+                  <strong className="tabular-nums">{outboxAudit?.userPersonalCount ?? 0}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Catálogo inicial importado:{' '}
+                  <strong className="tabular-nums">{outboxAudit?.seedImportedCount ?? 0}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Aguardando retry automático:{' '}
+                  <strong className="tabular-nums">{awaitingRetryCount}</strong>
+                  {formattedNextRetry ? ` (próximo às ${formattedNextRetry})` : ''}
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Conflitos resolvidos:{' '}
+                  <strong className="tabular-nums">{lastSyncReport?.conflictsResolved ?? 0}</strong>
+                </div>
+              </div>
+
+              {outboxAudit && Object.keys(outboxAudit.byEntityType).length > 0 && (
+                <div className="th-stack-xs">
+                  <span className="t-label-sm" style={{ color: 'var(--ds-text-muted)' }}>
+                    Pendentes por entidade
+                  </span>
+                  <div className="th-row-wrap" style={{ gap: 6 }}>
+                    {Object.entries(outboxAudit.byEntityType).map(([entity, count]) => (
+                      <TheologyBadge key={entity} tone="neutral">
+                        {SYNC_ENTITY_LABELS[entity] ?? entity}: {count}
+                      </TheologyBadge>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {((lastSyncReport?.errors.length ?? 0) > 0 || (outboxAudit?.sampleErrors.length ?? 0) > 0) && (
+                <div className="th-stack-xs">
+                  <span className="t-label-sm" style={{ color: 'var(--ds-error)' }}>
+                    Ocorrências registradas
+                  </span>
+                  <div className="th-stack-xs" style={{ maxHeight: 140, overflowY: 'auto' }}>
+                    {(lastSyncReport?.errors ?? []).slice(0, 6).map((err, idx) => (
+                      <div
+                        key={`${err.entityType}-${err.entityId}-${idx}`}
+                        className="t-body-sm"
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--ds-error-subtle)',
+                          color: 'var(--ds-error)',
+                        }}
+                      >
+                        <strong>{SYNC_ENTITY_LABELS[err.entityType] ?? err.entityType}:</strong> {err.message}
+                      </div>
+                    ))}
+                    {(lastSyncReport?.errors.length ?? 0) === 0 &&
+                      (outboxAudit?.sampleErrors ?? []).slice(0, 6).map((err, idx) => (
+                        <div
+                          key={`${err.entityType}-${err.entityId}-${idx}`}
+                          className="t-body-sm"
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            background: 'var(--ds-error-subtle)',
+                            color: 'var(--ds-error)',
+                          }}
+                        >
+                          <strong>{SYNC_ENTITY_LABELS[err.entityType] ?? err.entityType}</strong> (tentativa{' '}
+                          {err.retryCount}): {err.lastError}
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 4. Guest-to-Account Migration Prompt when local offline data exists */}
         {user && guestMigration && guestMigration.hasLocalGuestData && (
           <div
             style={{
@@ -814,8 +1069,11 @@ export function TheologySyncDialog({
             <strong className="t-title-sm">Migração segura de dados locais detectada</strong>
             <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
               Encontramos <strong>{guestMigration.localItemsCount}</strong> registro(s) criados no modo local antes do
-              login{guestMigration.hasRemoteData ? ` e ${guestMigration.remoteItemsCount} registro(s) na sua conta na nuvem` : ''}.
-              Escolha como deseja prosseguir sem sobrescrever dados silenciosamente:
+              login
+              {guestMigration.hasRemoteData
+                ? ` e ${guestMigration.remoteItemsCount} registro(s) na sua conta na nuvem`
+                : ''}
+              . Um snapshot de segurança é gravado automaticamente antes de mesclar:
             </p>
             <div className="th-row-wrap" style={{ gap: 8 }}>
               <TheologyButton size="sm" onClick={() => onMigrateGuest('merge')}>
@@ -843,7 +1101,41 @@ export function TheologySyncDialog({
           </div>
         )}
 
-        {/* Sync Preferences & Privacy */}
+        {/* 5. Backup & Transferência entre domínios */}
+        {(onExportBackup || onRestoreBackup) && (
+          <div className="th-stack-xs">
+            <span className="th-eyebrow">BACKUP E PORTABILIDADE</span>
+            <div className="th-row-wrap" style={{ gap: 8 }}>
+              {onExportBackup && (
+                <TheologyOutlinedButton
+                  size="sm"
+                  icon={<Download size={14} />}
+                  onClick={onExportBackup}
+                  data-testid="sync-export-backup-btn"
+                >
+                  Exportar backup JSON
+                </TheologyOutlinedButton>
+              )}
+              {onRestoreBackup && (
+                <label className="th-btn th-btn-outlined th-btn-sm" style={{ cursor: 'pointer', gap: 6 }}>
+                  <Upload size={14} aria-hidden="true" />
+                  <span>Restaurar backup JSON</span>
+                  <input
+                    type="file"
+                    accept="application/json,.json"
+                    style={{ display: 'none' }}
+                    onChange={e => {
+                      onRestoreBackup(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 6. Sync Preferences & Privacy */}
         <div className="th-stack-sm">
           <span className="th-eyebrow">PREFERÊNCIAS & PRIVACIDADE</span>
           <TheologySwitch
@@ -871,14 +1163,6 @@ export function TheologySyncDialog({
             <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
               Isolamento garantido por Row Level Security (PostgreSQL + auth.uid()).
             </span>
-            <button
-              type="button"
-              onClick={onSwitchAccount}
-              className="t-label-md"
-              style={{ border: 0, background: 'transparent', color: 'var(--ds-academic)', cursor: 'pointer' }}
-            >
-              Trocar conta Google
-            </button>
           </div>
         )}
       </div>
