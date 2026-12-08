@@ -12,6 +12,7 @@ import {
   recordKey,
   recordOutboxItemFailure,
   resetOutboxRetryBackoff,
+  resolvePostgresTableForSyncEntity,
   scopedKey,
   setSyncCursor,
   type AcademicPlanRecord,
@@ -34,9 +35,24 @@ import {
   type SubjectBookReadingType,
   type SubjectRecord,
   type SyncEntityType,
+  type SyncOutboxItem,
   type TheologicalNote,
   type UserWebPreferences,
 } from './db';
+import {
+  SYNC_BATCH_SIZE,
+  classifyDetailedSyncError,
+  executeResilientBatchUpsert,
+  normalizeBookDedupeKey,
+  normalizeBookRecordForSync,
+  normalizeIsbnKey,
+  sanitizeIsoTimestampOrNull,
+  sanitizeRequiredIsoTimestamp,
+  validateBookUpsertRowForPostgres,
+  type DetailedSyncErrorCategory,
+  type PostgresBookUpsertRow,
+  type SyncBatchProgressEvent,
+} from './bookSyncNormalizer';
 import { computeBackoffMs, createOfficial2027Plan, resolveSyncConflict } from './planEngine';
 import {
   APP_VERSION,
@@ -243,21 +259,20 @@ export type CloudSyncVisualState =
   | 'partial'
   | 'error';
 
-export type SyncErrorCategory =
-  | 'dependency_fk'
-  | 'rls_permission'
-  | 'auth_session'
-  | 'schema_constraint'
-  | 'network'
-  | 'unknown';
+export type SyncErrorCategory = DetailedSyncErrorCategory;
+export type { SyncBatchProgressEvent };
+export { SYNC_BATCH_SIZE };
 
 export interface SyncItemError {
   phase: 'profile' | 'push' | 'pull';
+  table?: string;
   entityType: string;
   entityId: string;
   category: SyncErrorCategory;
   message: string;
   code?: string;
+  httpStatus?: number | null;
+  isPermanent?: boolean;
 }
 
 export type SyncOutcomeStatus = 'synced' | 'partial' | 'error' | 'offline' | 'cancelled';
@@ -293,53 +308,21 @@ export function classifySyncErrorCategory(rawError: unknown): {
   category: SyncErrorCategory;
   message: string;
   code?: string;
+  httpStatus?: number | null;
+  isPermanent: boolean;
+  isGlobalBatchError: boolean;
+  shouldAbortRemaining: boolean;
 } {
-  const errObj = (rawError ?? {}) as { code?: string; message?: string; details?: string; hint?: string };
-  const code = typeof errObj.code === 'string' ? errObj.code : undefined;
-  const rawMessage =
-    rawError instanceof Error
-      ? rawError.message
-      : typeof errObj.message === 'string'
-        ? errObj.message
-        : 'Erro desconhecido durante a sincronização.';
-  const lower = `${code ?? ''} ${rawMessage} ${errObj.details ?? ''}`.toLowerCase();
-
-  if (code === '23503' || lower.includes('foreign key') || lower.includes('violates foreign key')) {
-    return {
-      category: 'dependency_fk',
-      code,
-      message: 'Dependência ausente na nuvem (plano, disciplina ou livro ainda não sincronizado).',
-    };
-  }
-  if (code === '42501' || lower.includes('row-level security') || lower.includes('permission denied')) {
-    return {
-      category: 'rls_permission',
-      code,
-      message: 'Permissão negada pelas políticas de segurança da conta (RLS).',
-    };
-  }
-  if (code === '23514' || code === '22P02' || lower.includes('check constraint') || lower.includes('invalid input syntax')) {
-    return {
-      category: 'schema_constraint',
-      code,
-      message: `Registro fora do formato esperado pelo banco: ${rawMessage}`,
-    };
-  }
-  if (lower.includes('jwt') || lower.includes('session') || lower.includes('not authenticated') || lower.includes('401')) {
-    return {
-      category: 'auth_session',
-      code,
-      message: 'Sessão Google expirada ou inválida. Entre novamente com sua conta Google.',
-    };
-  }
-  if (lower.includes('failed to fetch') || lower.includes('network') || lower.includes('timeout') || lower.includes('offline')) {
-    return {
-      category: 'network',
-      code,
-      message: 'Falha de conexão com a nuvem. Suas alterações continuam protegidas localmente.',
-    };
-  }
-  return { category: 'unknown', code, message: rawMessage };
+  const classified = classifyDetailedSyncError(rawError);
+  return {
+    category: classified.category,
+    code: classified.code,
+    httpStatus: classified.httpStatus ?? null,
+    message: classified.message,
+    isPermanent: classified.isPermanent,
+    isGlobalBatchError: classified.isGlobalBatchError,
+    shouldAbortRemaining: classified.shouldAbortRemaining,
+  };
 }
 
 export function computeSyncExecutionStatus(params: {
@@ -706,61 +689,184 @@ export interface GuestMigrationSummary {
   localItemsCount: number;
   hasRemoteData: boolean;
   remoteItemsCount: number;
+  alreadyMigrated?: boolean;
+  guestFingerprint?: string;
 }
 
-export async function inspectGuestMigrationNeed(userId: string): Promise<GuestMigrationSummary> {
+const GUEST_MIGRATION_COMPLETED_PREFIX = 'guest-migration-completed:';
+
+interface GuestMigrationMarkerRecord {
+  strategy: 'merge' | 'keep_remote_only';
+  fingerprint: string;
+  completedAt: string;
+  migratedCount: number;
+  skippedDuplicates: number;
+}
+
+async function computeGuestScopeFingerprint(): Promise<{
+  fingerprint: string;
+  counts: {
+    guestRecs: number;
+    guestPlans: number;
+    guestSubjects: number;
+    guestBooks: BookRecord[];
+    guestLinks: number;
+    guestLessons: number;
+    guestAssignments: number;
+    guestNotes: number;
+    guestJournal: number;
+    guestSessions: number;
+    guestFlashcards: number;
+    guestFavorites: number;
+  };
+}> {
   const [
-    guestRecs,
-    guestPlans,
-    guestSubjects,
-    guestBooks,
-    guestLinks,
-    guestLessons,
-    guestAssignments,
-    guestNotes,
-    guestJournal,
-    guestSessions,
-    guestFlashcards,
-    guestFavorites,
+    guestRecsArr,
+    guestPlansArr,
+    guestSubjectsArr,
+    guestBooksArr,
+    guestLinksArr,
+    guestLessonsArr,
+    guestAssignmentsArr,
+    guestNotesArr,
+    guestJournalArr,
+    guestSessionsArr,
+    guestFlashcardsArr,
+    guestFavoritesArr,
   ] = await Promise.all([
-    db.records.where('scope').equals('guest').count(),
+    db.records.where('scope').equals('guest').toArray(),
     db.academicPlans
       .where('scope')
       .equals('guest')
       .filter((p) => p.id !== OFFICIAL_PLAN_2027_ID && !p.deletedAt)
-      .count(),
+      .toArray(),
     db.subjects
       .where('scope')
       .equals('guest')
       .filter((s) => s.origin === 'custom' && !s.deletedAt)
-      .count(),
-    db.customBooks.where('scope').equals('guest').filter((b) => !b.deletedAt).count(),
-    db.subjectBooks.where('scope').equals('guest').filter((sb) => !sb.deletedAt).count(),
-    db.customLessons.where('scope').equals('guest').filter((l) => !l.deletedAt).count(),
-    db.customAssignments.where('scope').equals('guest').filter((a) => !a.deletedAt).count(),
-    db.notes.where('scope').equals('guest').count(),
-    db.journal.where('scope').equals('guest').count(),
-    db.studySessions.where('scope').equals('guest').count(),
-    db.flashcards.where('scope').equals('guest').count(),
-    db.favorites.where('scope').equals('guest').count(),
+      .toArray(),
+    db.customBooks.where('scope').equals('guest').filter((b) => !b.deletedAt).toArray(),
+    db.subjectBooks.where('scope').equals('guest').filter((sb) => !sb.deletedAt).toArray(),
+    db.customLessons.where('scope').equals('guest').filter((l) => !l.deletedAt).toArray(),
+    db.customAssignments.where('scope').equals('guest').filter((a) => !a.deletedAt).toArray(),
+    db.notes.where('scope').equals('guest').toArray(),
+    db.journal.where('scope').equals('guest').toArray(),
+    db.studySessions.where('scope').equals('guest').toArray(),
+    db.flashcards.where('scope').equals('guest').toArray(),
+    db.favorites.where('scope').equals('guest').toArray(),
   ]);
 
+  let latestUpdatedAt = '';
+  const trackTs = (ts?: string | null) => {
+    if (ts && ts > latestUpdatedAt) latestUpdatedAt = ts;
+  };
+  for (const r of guestRecsArr) trackTs(r.updatedAt);
+  for (const p of guestPlansArr) trackTs(p.updatedAt);
+  for (const s of guestSubjectsArr) trackTs(s.updatedAt);
+  for (const b of guestBooksArr) trackTs(b.updatedAt);
+  for (const l of guestLinksArr) trackTs(l.updatedAt);
+  for (const l of guestLessonsArr) trackTs(l.updatedAt);
+  for (const a of guestAssignmentsArr) trackTs(a.updatedAt);
+  for (const n of guestNotesArr) trackTs(n.updatedAt);
+  for (const j of guestJournalArr) trackTs(j.updatedAt);
+  for (const s of guestSessionsArr) trackTs(s.completedAt);
+  for (const f of guestFlashcardsArr) trackTs(f.updatedAt);
+  for (const fav of guestFavoritesArr) trackTs(fav.createdAt);
+
+  const fingerprint = [
+    guestRecsArr.length,
+    guestPlansArr.length,
+    guestSubjectsArr.length,
+    guestBooksArr.length,
+    guestLinksArr.length,
+    guestLessonsArr.length,
+    guestAssignmentsArr.length,
+    guestNotesArr.length,
+    guestJournalArr.length,
+    guestSessionsArr.length,
+    guestFlashcardsArr.length,
+    guestFavoritesArr.length,
+    latestUpdatedAt,
+  ].join('|');
+
+  return {
+    fingerprint,
+    counts: {
+      guestRecs: guestRecsArr.length,
+      guestPlans: guestPlansArr.length,
+      guestSubjects: guestSubjectsArr.length,
+      guestBooks: guestBooksArr,
+      guestLinks: guestLinksArr.length,
+      guestLessons: guestLessonsArr.length,
+      guestAssignments: guestAssignmentsArr.length,
+      guestNotes: guestNotesArr.length,
+      guestJournal: guestJournalArr.length,
+      guestSessions: guestSessionsArr.length,
+      guestFlashcards: guestFlashcardsArr.length,
+      guestFavorites: guestFavoritesArr.length,
+    },
+  };
+}
+
+async function readGuestMigrationMarker(userId: string): Promise<GuestMigrationMarkerRecord | null> {
+  try {
+    const raw = await db.meta.get(`${GUEST_MIGRATION_COMPLETED_PREFIX}${userId}`);
+    if (!raw?.value) return null;
+    const parsed = JSON.parse(raw.value) as Partial<GuestMigrationMarkerRecord>;
+    if (typeof parsed.fingerprint === 'string' && typeof parsed.completedAt === 'string') {
+      return parsed as GuestMigrationMarkerRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectGuestMigrationNeed(userId: string): Promise<GuestMigrationSummary> {
+  const [{ fingerprint, counts }, marker, existingUserBooks] = await Promise.all([
+    computeGuestScopeFingerprint(),
+    readGuestMigrationMarker(userId),
+    db.customBooks.where('scope').equals(userId).filter((b) => !b.deletedAt).toArray(),
+  ]);
+
+  // Se o mesmo conjunto de dados locais já foi migrado ou dispensado para este usuário, nunca reabrir o prompt em loop!
+  if (marker && marker.fingerprint === fingerprint) {
+    return {
+      hasLocalGuestData: false,
+      localItemsCount: 0,
+      hasRemoteData: false,
+      remoteItemsCount: 0,
+      alreadyMigrated: true,
+      guestFingerprint: fingerprint,
+    };
+  }
+
+  // Exclui livros do catálogo seed que já existem com o mesmo conteúdo na conta autenticada (evita falso aviso de 347 duplicatas)
+  const existingUserBookIds = new Set(existingUserBooks.map((b) => b.id));
+  const existingUserBookKeys = new Set(existingUserBooks.map((b) => normalizeBookDedupeKey(b.title, b.author)));
+  const unmigratedGuestBooksCount = counts.guestBooks.filter((gb) => {
+    const isSeed = gb.id.startsWith('seed-lib-') || gb.technicalMetadata?.importSource === 'library_import_seed';
+    if (!isSeed) return !existingUserBookIds.has(gb.id);
+    const alreadyInUser = existingUserBookIds.has(gb.id) || existingUserBookKeys.has(normalizeBookDedupeKey(gb.title, gb.author));
+    return !alreadyInUser;
+  }).length;
+
   const localItemsCount =
-    guestRecs +
-    guestPlans +
-    guestSubjects +
-    guestBooks +
-    guestLinks +
-    guestLessons +
-    guestAssignments +
-    guestNotes +
-    guestJournal +
-    guestSessions +
-    guestFlashcards +
-    guestFavorites;
+    counts.guestRecs +
+    counts.guestPlans +
+    counts.guestSubjects +
+    unmigratedGuestBooksCount +
+    counts.guestLinks +
+    counts.guestLessons +
+    counts.guestAssignments +
+    counts.guestNotes +
+    counts.guestJournal +
+    counts.guestSessions +
+    counts.guestFlashcards +
+    counts.guestFavorites;
 
   let remoteItemsCount = 0;
-  if (supabase) {
+  if (supabase && localItemsCount > 0) {
     const [rProg, rPlans, rSubj, rBooks, rLessons] = await Promise.all([
       supabase.from('user_progress').select('entity_id', { count: 'exact', head: true }).eq('user_id', userId),
       supabase.from('academic_plans').select('id', { count: 'exact', head: true }).eq('user_id', userId),
@@ -781,33 +887,57 @@ export async function inspectGuestMigrationNeed(userId: string): Promise<GuestMi
     localItemsCount,
     hasRemoteData: remoteItemsCount > 0,
     remoteItemsCount,
+    alreadyMigrated: false,
+    guestFingerprint: fingerprint,
   };
-}
-
-function normalizeBookTitleKey(title: string, author?: string): string {
-  const norm = (value: string) =>
-    value
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
-  return `${norm(title)}::${norm(author ?? '')}`;
 }
 
 /**
  * Migra dados locais do modo offline (`scope = 'guest'`) para a conta autenticada sem perda de dados:
  * - Salva snapshot JSON completo de segurança em `db.meta` antes de copiar qualquer registro.
  * - Preserva intactos os registros do escopo `guest` graças às chaves compostas `[scope+id]`.
- * - Deduplica livros por título/autor normalizados para nunca gerar 347 livros duplicados entre dispositivos.
- * - Preserva IDs, versões, datas, histórico de leitura e tombstones.
+ * - Deduplica livros por ID, título/autor normalizados e ISBN para nunca gerar 347 livros duplicados.
+ * - Normaliza rigorosamente cada livro antes de salvar e enfileirar no Outbox.
+ * - Registra marcador persistente (`guest-migration-completed:${userId}`) para que o aviso não reapareça em loop.
+ * - 100% idempotente: clicar novamente em "Mesclar" nunca duplica dados nem perde histórico.
  */
 export async function migrateGuestDataToAccount(
   userId: string,
   strategy: 'merge' | 'keep_remote_only',
-): Promise<{ migratedCount: number; skippedDuplicates: number; backupSaved: boolean }> {
+): Promise<{
+  migratedCount: number;
+  skippedDuplicates: number;
+  backupSaved: boolean;
+  alreadyMigrated: boolean;
+}> {
+  const [{ fingerprint }, existingMarker] = await Promise.all([
+    computeGuestScopeFingerprint(),
+    readGuestMigrationMarker(userId),
+  ]);
+
+  const nowIso = new Date().toISOString();
+
   if (strategy === 'keep_remote_only') {
-    return { migratedCount: 0, skippedDuplicates: 0, backupSaved: false };
+    await db.meta.put({
+      key: `${GUEST_MIGRATION_COMPLETED_PREFIX}${userId}`,
+      value: JSON.stringify({
+        strategy: 'keep_remote_only',
+        fingerprint,
+        completedAt: nowIso,
+        migratedCount: 0,
+        skippedDuplicates: 0,
+      } satisfies GuestMigrationMarkerRecord),
+    });
+    return { migratedCount: 0, skippedDuplicates: 0, backupSaved: false, alreadyMigrated: false };
+  }
+
+  if (existingMarker && existingMarker.strategy === 'merge' && existingMarker.fingerprint === fingerprint) {
+    return {
+      migratedCount: 0,
+      skippedDuplicates: existingMarker.skippedDuplicates,
+      backupSaved: true,
+      alreadyMigrated: true,
+    };
   }
 
   let backupSaved = false;
@@ -824,6 +954,7 @@ export async function migrateGuestDataToAccount(
 
   let migratedCount = 0;
   let skippedDuplicates = 0;
+  let migratedSeedBooks = 0;
 
   const [
     guestPlans,
@@ -860,9 +991,12 @@ export async function migrateGuestDataToAccount(
   ]);
 
   const existingBookByTitleKey = new Map<string, BookRecord>();
+  const existingBookByIsbn = new Map<string, BookRecord>();
   for (const existingBook of existingUserBooks) {
     if (!existingBook.deletedAt) {
-      existingBookByTitleKey.set(normalizeBookTitleKey(existingBook.title, existingBook.author), existingBook);
+      existingBookByTitleKey.set(normalizeBookDedupeKey(existingBook.title, existingBook.author), existingBook);
+      const isbnKey = normalizeIsbnKey(existingBook.isbn);
+      if (isbnKey) existingBookByIsbn.set(isbnKey, existingBook);
     }
   }
   const remappedBookIds = new Map<string, string>();
@@ -913,26 +1047,37 @@ export async function migrateGuestDataToAccount(
 
   for (const book of guestBooks) {
     if (book.deletedAt) continue;
-    const titleKey = normalizeBookTitleKey(book.title, book.author);
-    const duplicate = existingBookByTitleKey.get(titleKey);
+    const titleKey = normalizeBookDedupeKey(book.title, book.author);
+    const isbnKey = normalizeIsbnKey(book.isbn);
+    const duplicate =
+      existingBookByTitleKey.get(titleKey) ??
+      (isbnKey ? existingBookByIsbn.get(isbnKey) : undefined);
+
     if (duplicate && duplicate.id !== book.id) {
       remappedBookIds.set(book.id, duplicate.id);
       skippedDuplicates++;
       continue;
     }
+
     const existing = await db.customBooks.get(scopedKey(userId, book.id));
-    if (existing && Date.parse(existing.updatedAt) >= Date.parse(book.updatedAt)) {
+    if (existing && !existing.deletedAt && Date.parse(existing.updatedAt) >= Date.parse(book.updatedAt)) {
       skippedDuplicates++;
       continue;
     }
-    const cloned: BookRecord = {
-      ...book,
-      scope: userId,
-      version: Math.max(book.version ?? 1, (existing?.version ?? 0) + 1),
-    };
+
+    const cloned = normalizeBookRecordForSync(
+      {
+        ...book,
+        scope: userId,
+        version: Math.max(book.version ?? 1, (existing?.version ?? 0) + 1),
+      },
+      nowIso,
+    );
     await db.customBooks.put(cloned);
     existingBookByTitleKey.set(titleKey, cloned);
+    if (isbnKey) existingBookByIsbn.set(isbnKey, cloned);
     const isSeed = book.id.startsWith('seed-lib-') || book.technicalMetadata?.importSource === 'library_import_seed';
+    if (isSeed) migratedSeedBooks++;
     await enqueueSyncOutbox({
       scope: userId,
       entityType: 'book',
@@ -977,7 +1122,7 @@ export async function migrateGuestDataToAccount(
       const cloned: CustomLessonRecord = {
         ...lesson,
         scope: userId,
-        linkedBookIds: (lesson.linkedBookIds ?? []).map(bid => remappedBookIds.get(bid) ?? bid),
+        linkedBookIds: (lesson.linkedBookIds ?? []).map((bid) => remappedBookIds.get(bid) ?? bid),
         version: Math.max(lesson.version ?? 1, (existing?.version ?? 0) + 1),
       };
       await db.customLessons.put(cloned);
@@ -1134,7 +1279,27 @@ export async function migrateGuestDataToAccount(
     await db.highlights.put({ ...hl, scope: userId });
   }
 
-  return { migratedCount, skippedDuplicates, backupSaved };
+  // Se o catálogo seed de livros foi migrado do guest, marca o seed da conta como concluído para evitar reimportação duplicada
+  if (migratedSeedBooks >= 300) {
+    await db.meta.put({
+      key: `library-kindle-import-v2:${userId}`,
+      value: JSON.stringify({ added: migratedSeedBooks, merged: skippedDuplicates, source: 'guest_migration', at: nowIso }),
+    });
+  }
+
+  // Persiste conclusão da migração para que o aviso nunca reapareça em loop após mesclar com sucesso
+  await db.meta.put({
+    key: `${GUEST_MIGRATION_COMPLETED_PREFIX}${userId}`,
+    value: JSON.stringify({
+      strategy: 'merge',
+      fingerprint,
+      completedAt: nowIso,
+      migratedCount,
+      skippedDuplicates,
+    } satisfies GuestMigrationMarkerRecord),
+  });
+
+  return { migratedCount, skippedDuplicates, backupSaved, alreadyMigrated: false };
 }
 
 type RemoteProgress = {
@@ -1434,38 +1599,44 @@ export function buildSubjectUpsertRow(s: SubjectRecord, userId: string, versionO
   };
 }
 
-export function buildBookUpsertRow(b: BookRecord, userId: string, versionOverride?: number, deletedAtOverride?: string | null) {
+export function buildBookUpsertRow(
+  b: BookRecord,
+  userId: string,
+  versionOverride?: number,
+  deletedAtOverride?: string | null,
+): PostgresBookUpsertRow {
+  const normalized = normalizeBookRecordForSync(b);
   return {
-    id: b.id,
+    id: normalized.id,
     user_id: userId,
-    title: b.title?.trim() || 'Obra sem título',
-    author: b.author?.trim() || 'Autor não informado',
-    publisher: b.publisher ?? '',
-    edition: b.edition ?? '',
-    publication_year: sanitizePublicationYearOrNull(b.publicationYear),
-    isbn: b.isbn ?? '',
-    total_pages: sanitizePositiveIntOrNull(b.totalPages),
-    language: b.language || 'Português',
-    category: b.category ?? '',
-    book_format: sanitizeBookFormat(b.format, b.formats),
-    description: b.description ?? '',
-    cover_url: b.coverUrl ?? '',
-    reference_url: b.referenceUrl ?? '',
-    notes: b.notes ?? '',
-    chapters: Array.isArray(b.chapters) ? b.chapters : [],
-    reading_status: sanitizeReadingStatus(b.readingStatus),
-    pages_read: sanitizeNonNegativeIntOrNull(b.pagesRead),
-    chapters_completed: Math.max(0, Math.round(Number(b.chaptersCompleted ?? 0) || 0)),
-    started_at: b.startedAt ?? null,
-    completed_at: b.completedAt ?? null,
-    reading_history: Array.isArray(b.readingHistory) ? b.readingHistory : [],
-    favorite: Boolean(b.favorite),
-    archived: Boolean(b.archived),
-    origin: b.origin === 'official_override' ? 'official_override' : 'custom',
-    official_book_id: b.officialBookId ?? null,
-    version: Math.max(versionOverride ?? 1, b.version ?? 1),
-    deleted_at: deletedAtOverride ?? b.deletedAt ?? null,
-    updated_at: b.updatedAt || new Date().toISOString(),
+    title: normalized.title,
+    author: normalized.author,
+    publisher: normalized.publisher,
+    edition: normalized.edition,
+    publication_year: sanitizePublicationYearOrNull(normalized.publicationYear),
+    isbn: normalized.isbn,
+    total_pages: sanitizePositiveIntOrNull(normalized.totalPages),
+    language: normalized.language || 'Português',
+    category: normalized.category,
+    book_format: sanitizeBookFormat(normalized.format, normalized.formats),
+    description: normalized.description,
+    cover_url: normalized.coverUrl,
+    reference_url: normalized.referenceUrl,
+    notes: normalized.notes,
+    chapters: Array.isArray(normalized.chapters) ? normalized.chapters : [],
+    reading_status: sanitizeReadingStatus(normalized.readingStatus),
+    pages_read: sanitizeNonNegativeIntOrNull(normalized.pagesRead),
+    chapters_completed: Math.max(0, Math.round(Number(normalized.chaptersCompleted ?? 0) || 0)),
+    started_at: sanitizeIsoTimestampOrNull(normalized.startedAt),
+    completed_at: sanitizeIsoTimestampOrNull(normalized.completedAt),
+    reading_history: Array.isArray(normalized.readingHistory) ? normalized.readingHistory : [],
+    favorite: Boolean(normalized.favorite),
+    archived: Boolean(normalized.archived),
+    origin: normalized.origin === 'official_override' ? 'official_override' : 'custom',
+    official_book_id: normalized.officialBookId ?? null,
+    version: Math.max(versionOverride ?? 1, normalized.version ?? 1),
+    deleted_at: sanitizeIsoTimestampOrNull(deletedAtOverride ?? normalized.deletedAt),
+    updated_at: sanitizeRequiredIsoTimestamp(normalized.updatedAt),
   };
 }
 
@@ -1627,6 +1798,7 @@ export async function syncProgress(
     resetBackoff?: boolean;
     fullPull?: boolean;
     isCancelled?: () => boolean;
+    onProgress?: (event: SyncBatchProgressEvent) => void;
   },
 ): Promise<SyncExecutionResult> {
   if (!supabase) {
@@ -1640,6 +1812,7 @@ export async function syncProgress(
   }
 
   const isCancelled = options?.isCancelled ?? (() => false);
+  const onProgress = options?.onProgress;
 
   // Valida sessão autenticada antes de qualquer leitura/escrita remota
   const sessionCheck = await verifyAuthenticatedSessionUser(userId);
@@ -1670,10 +1843,13 @@ export async function syncProgress(
       const classified = classifySyncErrorCategory(err);
       errors.push({
         phase: 'profile',
+        table: 'user_profiles',
         entityType: 'user_profiles',
         entityId: userId,
         category: classified.category,
         code: classified.code,
+        httpStatus: classified.httpStatus,
+        isPermanent: classified.isPermanent,
         message: classified.message,
       });
     }
@@ -1729,6 +1905,8 @@ export async function syncProgress(
   const outboxItems = (await db.syncOutbox.where('scope').equals(userId).toArray())
     .filter((item) => {
       if (item.syncedAt) return false;
+      // Erros permanentes não giram em loop automático; só são reexecutados quando o usuário solicita "Tentar novamente agora"
+      if (item.lastErrorPermanent) return false;
       if (item.nextRetryAt && Date.parse(item.nextRetryAt) > nowMs) return false;
       if (item.isPrivateContent) {
         if (item.entityType === 'note' && !privacy?.allowPrivateNotesSync) return false;
@@ -1742,14 +1920,21 @@ export async function syncProgress(
         a.updatedAt.localeCompare(b.updatedAt),
     );
 
-  for (const item of outboxItems) {
-    if (isCancelled()) break;
+  const preBookItems = outboxItems.filter((item) => outboxDependencyRank(item.entityType) < outboxDependencyRank('book'));
+  const bookItems = outboxItems.filter((item) => item.entityType === 'book');
+  const postBookItems = outboxItems.filter((item) => outboxDependencyRank(item.entityType) > outboxDependencyRank('book'));
+
+  let pushAborted = false;
+
+  const pushSingleOutboxItem = async (item: SyncOutboxItem): Promise<void> => {
+    if (isCancelled() || pushAborted) return;
+    const targetTable = resolvePostgresTableForSyncEntity(item.entityType);
     try {
       if (item.entityType === 'academic_plan') {
         const p = await hydratePlanForPush(userId, item.entityId, item.payload);
         if (!p) {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
+          return;
         }
         const { error } = await supabase
           .from('academic_plans')
@@ -1760,7 +1945,7 @@ export async function syncProgress(
         const s = await hydrateSubjectForPush(userId, item.entityId, item.payload);
         if (!s) {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
+          return;
         }
         await ensureParentPlanExists(s.academicPlanId);
         const { error } = await supabase
@@ -1768,22 +1953,11 @@ export async function syncProgress(
           .upsert(buildSubjectUpsertRow(s, userId, item.version, item.deletedAt), { onConflict: 'user_id,id' });
         if (error) throw error;
         ensuredSubjectIds.add(s.id);
-      } else if (item.entityType === 'book') {
-        const b = await hydrateBookForPush(userId, item.entityId, item.payload);
-        if (!b) {
-          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
-        }
-        const { error } = await supabase
-          .from('books')
-          .upsert(buildBookUpsertRow(b, userId, item.version, item.deletedAt), { onConflict: 'user_id,id' });
-        if (error) throw error;
-        ensuredBookIds.add(b.id);
       } else if (item.entityType === 'subject_book') {
         const sb = await hydrateSubjectBookForPush(userId, item.entityId, item.payload);
         if (!sb) {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
+          return;
         }
         await ensureParentPlanExists(sb.academicPlanId);
         await ensureParentSubjectExists(sb.subjectId, sb.academicPlanId);
@@ -1806,8 +1980,8 @@ export async function syncProgress(
             prescribed_completed: Boolean(sb.prescribedCompleted),
             prescribed_progress_percent: sanitizePercent(sb.prescribedProgressPercent),
             version: Math.max(item.version, sb.version ?? 1),
-            deleted_at: item.deletedAt ?? sb.deletedAt ?? null,
-            updated_at: sb.updatedAt || item.updatedAt,
+            deleted_at: sanitizeIsoTimestampOrNull(item.deletedAt ?? sb.deletedAt),
+            updated_at: sanitizeRequiredIsoTimestamp(sb.updatedAt || item.updatedAt),
           },
           { onConflict: 'user_id,id' },
         );
@@ -1816,7 +1990,7 @@ export async function syncProgress(
         const l = await hydrateLessonForPush(userId, item.entityId, item.payload);
         if (!l) {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
+          return;
         }
         await ensureParentPlanExists(l.academicPlanId);
         await ensureParentSubjectExists(l.subjectId, l.academicPlanId);
@@ -1843,8 +2017,8 @@ export async function syncProgress(
             archived: Boolean(l.archived),
             origin: l.origin === 'official_copy' ? 'official_copy' : 'custom',
             version: Math.max(item.version, l.version ?? 1),
-            deleted_at: item.deletedAt ?? l.deletedAt ?? null,
-            updated_at: l.updatedAt || item.updatedAt,
+            deleted_at: sanitizeIsoTimestampOrNull(item.deletedAt ?? l.deletedAt),
+            updated_at: sanitizeRequiredIsoTimestamp(l.updatedAt || item.updatedAt),
           },
           { onConflict: 'user_id,id' },
         );
@@ -1853,7 +2027,7 @@ export async function syncProgress(
         const a = await hydrateAssignmentForPush(userId, item.entityId, item.payload);
         if (!a) {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
+          return;
         }
         await ensureParentPlanExists(a.academicPlanId);
         await ensureParentSubjectExists(a.subjectId, a.academicPlanId);
@@ -1870,8 +2044,8 @@ export async function syncProgress(
             description: a.description ?? '',
             archived: Boolean(a.archived),
             version: Math.max(item.version, a.version ?? 1),
-            deleted_at: item.deletedAt ?? a.deletedAt ?? null,
-            updated_at: a.updatedAt || item.updatedAt,
+            deleted_at: sanitizeIsoTimestampOrNull(item.deletedAt ?? a.deletedAt),
+            updated_at: sanitizeRequiredIsoTimestamp(a.updatedAt || item.updatedAt),
           },
           { onConflict: 'user_id,id' },
         );
@@ -1890,7 +2064,7 @@ export async function syncProgress(
 
         if (!ALLOWED_PROGRESS_ENTITY_TYPES.has(mappedEntityType)) {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
-          continue;
+          return;
         }
 
         let resolvedPayload = item.payload;
@@ -1919,8 +2093,8 @@ export async function syncProgress(
             academic_plan_id: item.academicPlanId ?? OFFICIAL_PLAN_2027_ID,
             payload: resolvedPayload ?? {},
             version: Math.max(1, item.version ?? 1),
-            deleted_at: item.deletedAt,
-            updated_at: item.updatedAt,
+            deleted_at: sanitizeIsoTimestampOrNull(item.deletedAt),
+            updated_at: sanitizeRequiredIsoTimestamp(item.updatedAt),
           },
           { onConflict: 'user_id,entity_type,entity_id' },
         );
@@ -1935,17 +2109,144 @@ export async function syncProgress(
       if (classified.category === 'dependency_fk' || classified.category === 'rls_permission') {
         dependencyFailures++;
       }
-      const nextRetry = new Date(nowMs + computeBackoffMs(item.retryCount)).toISOString();
-      await recordOutboxItemFailure(item.id, item.version, item.updatedAt, classified.message, nextRetry);
+      const nextRetry = classified.isPermanent
+        ? null
+        : new Date(nowMs + computeBackoffMs(item.retryCount)).toISOString();
+      await recordOutboxItemFailure(item.id, item.version, item.updatedAt, classified.message, nextRetry, {
+        code: classified.code ?? null,
+        httpStatus: classified.httpStatus ?? null,
+        category: classified.category,
+        table: targetTable,
+        isPermanent: classified.isPermanent,
+      });
       errors.push({
         phase: 'push',
+        table: targetTable,
         entityType: item.entityType,
         entityId: item.entityId,
         category: classified.category,
         code: classified.code,
+        httpStatus: classified.httpStatus,
+        isPermanent: classified.isPermanent,
         message: classified.message,
       });
+      if (classified.shouldAbortRemaining) {
+        pushAborted = true;
+      }
     }
+  };
+
+  // 1A. Pais (planos e disciplinas) primeiro
+  for (const item of preBookItems) {
+    if (isCancelled() || pushAborted) break;
+    await pushSingleOutboxItem(item);
+  }
+
+  // 1B. Biblioteca pessoal em lotes resilientes de 25 registros (com bisseção automática em falha por linha)
+  if (bookItems.length > 0 && !isCancelled() && !pushAborted) {
+    const readyBookEntries: Array<{ item: SyncOutboxItem; row: PostgresBookUpsertRow }> = [];
+
+    for (const item of bookItems) {
+      if (isCancelled()) break;
+      const b = await hydrateBookForPush(userId, item.entityId, item.payload);
+      if (!b) {
+        await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
+        continue;
+      }
+      const row = buildBookUpsertRow(b, userId, item.version, item.deletedAt);
+      const validationIssues = validateBookUpsertRowForPostgres(row as unknown as Record<string, unknown>);
+      if (validationIssues.length > 0) {
+        const message = `Validação local rejeitou o livro antes do envio: ${validationIssues.join('; ')}`;
+        await recordOutboxItemFailure(item.id, item.version, item.updatedAt, message, null, {
+          code: 'LOCAL_VALIDATION',
+          httpStatus: null,
+          category: 'invalid_constraint',
+          table: 'books',
+          isPermanent: true,
+        });
+        errors.push({
+          phase: 'push',
+          table: 'books',
+          entityType: 'book',
+          entityId: item.entityId,
+          category: 'invalid_constraint',
+          code: 'LOCAL_VALIDATION',
+          httpStatus: null,
+          isPermanent: true,
+          message,
+        });
+        continue;
+      }
+      readyBookEntries.push({ item, row });
+    }
+
+    if (readyBookEntries.length > 0 && !isCancelled()) {
+      onProgress?.({
+        phase: 'push',
+        entityType: 'book',
+        processed: 0,
+        total: readyBookEntries.length,
+        pushed: 0,
+        failed: 0,
+        batchIndex: 0,
+        totalBatches: Math.ceil(readyBookEntries.length / SYNC_BATCH_SIZE),
+        message: `Sincronizando sua biblioteca — 0 de ${readyBookEntries.length} registros processados.`,
+      });
+
+      const batchOutcome = await executeResilientBatchUpsert({
+        entries: readyBookEntries,
+        batchSize: SYNC_BATCH_SIZE,
+        entityType: 'book',
+        entityLabel: 'sua biblioteca',
+        upsertRows: async (rows) => {
+          const { error } = await supabase!.from('books').upsert(rows, { onConflict: 'user_id,id' });
+          return { error };
+        },
+        onItemSucceeded: async (item) => {
+          await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
+          ensuredBookIds.add(item.entityId);
+          pushed++;
+        },
+        onItemFailed: async (item, classified) => {
+          if (classified.category === 'dependency_fk' || classified.category === 'rls_permission') {
+            dependencyFailures++;
+          }
+          const nextRetry = classified.isPermanent
+            ? null
+            : new Date(nowMs + computeBackoffMs(item.retryCount)).toISOString();
+          await recordOutboxItemFailure(item.id, item.version, item.updatedAt, classified.message, nextRetry, {
+            code: classified.code ?? null,
+            httpStatus: classified.httpStatus ?? null,
+            category: classified.category,
+            table: 'books',
+            isPermanent: classified.isPermanent,
+          });
+          errors.push({
+            phase: 'push',
+            table: 'books',
+            entityType: 'book',
+            entityId: item.entityId,
+            category: classified.category,
+            code: classified.code,
+            httpStatus: classified.httpStatus ?? null,
+            isPermanent: classified.isPermanent,
+            message: classified.message,
+          });
+        },
+        onProgress,
+        isCancelled,
+      });
+
+      if (batchOutcome.aborted) {
+        pushAborted = true;
+      }
+    }
+  }
+
+  // 1C. Filhos (vínculos disciplina-livro, aulas, avaliações e progresso)
+  for (const item of postBookItems) {
+    if (isCancelled() || pushAborted) break;
+    await pushSingleOutboxItem(item);
   }
 
   // 2. Pull incremental/paginado das 7 tabelas de dados (nunca trunca após 1000 linhas)
@@ -2132,10 +2433,13 @@ export async function syncProgress(
       const classified = classifySyncErrorCategory(err);
       errors.push({
         phase: 'pull',
+        table: 'user_progress',
         entityType: 'user_progress',
         entityId: userId,
         category: classified.category,
         code: classified.code,
+        httpStatus: classified.httpStatus,
+        isPermanent: classified.isPermanent,
         message: classified.message,
       });
     }
@@ -2161,10 +2465,13 @@ export async function syncProgress(
       const classified = classifySyncErrorCategory(err);
       errors.push({
         phase: 'pull',
+        table: tableName,
         entityType: tableName,
         entityId: userId,
         category: classified.category,
         code: classified.code,
+        httpStatus: classified.httpStatus,
+        isPermanent: classified.isPermanent,
         message: classified.message,
       });
     }

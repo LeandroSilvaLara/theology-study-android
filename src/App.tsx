@@ -62,6 +62,7 @@ import {
   DEFAULT_PREFERENCES,
   deleteScopeRecords,
   enqueueSyncOutbox,
+  enqueueSyncOutboxBulk,
   favoriteKey,
   inspectOutboxAudit,
   loadPreferences,
@@ -115,6 +116,10 @@ import {
   type Sm2Quality,
 } from './lib/studyEngines';
 import {
+  buildNormalizedSeedBookRecord,
+  type LibraryImportSeedItem,
+} from './lib/bookSyncNormalizer';
+import {
   cloudConfigured,
   consumeExternalAuthIntent,
   initializeAuthSessionOnce,
@@ -129,6 +134,7 @@ import {
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
   type GuestMigrationSummary,
+  type SyncBatchProgressEvent,
   type SyncExecutionResult,
 } from './lib/supabase';
 import { SyncCoordinator, type SyncCoordinatorRunOutcome } from './lib/syncCoordinator';
@@ -248,6 +254,7 @@ export default function App() {
   const [syncStatusOverride, setSyncStatusOverride] = useState<'idle' | 'syncing' | 'synced' | 'partial' | 'error'>('idle');
   const [syncMessage, setSyncMessage] = useState('');
   const [lastSyncReport, setLastSyncReport] = useState<SyncExecutionResult | null>(null);
+  const [syncProgressInfo, setSyncProgressInfo] = useState<SyncBatchProgressEvent | null>(null);
   const [outboxAudit, setOutboxAudit] = useState<OutboxAuditSummary | null>(null);
   const [guestMigration, setGuestMigration] = useState<GuestMigrationSummary | null>(null);
   const [toast, setToast] = useState('');
@@ -352,6 +359,10 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const importKindleLibrary = async () => {
+      // Se há migração pendente de dados locais (guest -> conta Google), aguarda a decisão do usuário
+      // para evitar duplicar o seed de 347 livros antes da mesclagem segura.
+      if (scope !== 'guest' && guestMigration?.hasLocalGuestData) return;
+
       const markerKey = `library-kindle-import-v2:${scope}`;
       const marker = await db.meta.get(markerKey);
       if (marker || cancelled) return;
@@ -371,14 +382,16 @@ export default function App() {
         officialBooks.map(item => [normalizeLibraryTitle(String(item.Livro ?? item.title ?? '')), item]),
       );
 
-      for (const [seedIndex, item] of (libraryImportSeed as Array<{
-        title: string;
-        author: string;
-        category: string;
-        formats: ('kindle' | 'physical')[];
-        kindleStatus?: 'Adquirido' | 'Emprestado' | '';
-        physicalNote?: string;
-      }>).entries()) {
+      const booksToPut: BookRecord[] = [];
+      const outboxEntries: Array<{
+        scope: string;
+        entityType: 'book';
+        entityId: string;
+        payload: Record<string, unknown>;
+        version: number;
+      }> = [];
+
+      for (const [seedIndex, item] of (libraryImportSeed as LibraryImportSeedItem[]).entries()) {
         const key = normalizeLibraryTitle(item.title);
         const current = existingByTitle.get(key);
         if (current) {
@@ -388,7 +401,7 @@ export default function App() {
             (!current.kindleStatus && Boolean(item.kindleStatus)) ||
             (!current.physicalNote && Boolean(item.physicalNote));
           if (changed) {
-            await db.customBooks.put({
+            booksToPut.push({
               ...current,
               formats,
               kindleStatus: current.kindleStatus || item.kindleStatus || '',
@@ -405,98 +418,41 @@ export default function App() {
         if (official) {
           const officialId = String(official.id ?? official.Livro ?? key);
           const recordId = `ov-${scope}-${officialId}`;
-          await db.customBooks.put({
+          const normalizedOfficial = buildNormalizedSeedBookRecord(item, seedIndex, scope, now);
+          booksToPut.push({
+            ...normalizedOfficial,
             id: recordId,
-            scope,
-            title: item.title,
-            author: item.author,
-            publisher: '',
-            edition: '',
-            publicationYear: null,
-            isbn: '',
-            totalPages: null,
-            language: 'Português',
-            category: item.category,
-            description: '',
-            coverUrl: '',
-            referenceUrl: '',
-            notes: '',
-            technicalMetadata: { importSource: 'library_import_seed' },
-            formats: item.formats,
-            kindleStatus: item.kindleStatus ?? '',
-            physicalNote: item.physicalNote ?? '',
-            chapters: [],
-            readingStatus: 'Não iniciado',
-            pagesRead: null,
-            chaptersCompleted: 0,
-            startedAt: null,
-            completedAt: null,
-            readingHistory: [],
-            favorite: false,
-            archived: false,
             origin: 'official_override',
             officialBookId: officialId,
-            createdAt: now,
-            updatedAt: now,
-            version: 1,
-            deletedAt: null,
           });
           merged += 1;
           continue;
         }
 
-        const slug = key.slice(0, 48).replace(/\s+/g, '-');
-        const id = `seed-lib-${String(seedIndex + 1).padStart(3, '0')}-${slug}`;
-        const createdRecord: BookRecord = {
-          id,
-          scope,
-          title: item.title,
-          author: item.author,
-          publisher: '',
-          edition: '',
-          publicationYear: null,
-          isbn: '',
-          totalPages: null,
-          language: 'Português',
-          category: item.category,
-          description: '',
-          coverUrl: '',
-          referenceUrl: '',
-          notes: '',
-          technicalMetadata: { importSource: 'library_import_seed' },
-          formats: item.formats,
-          kindleStatus: item.kindleStatus ?? '',
-          physicalNote: item.physicalNote ?? '',
-          chapters: [],
-          readingStatus: 'Não iniciado',
-          pagesRead: null,
-          chaptersCompleted: 0,
-          startedAt: null,
-          completedAt: null,
-          readingHistory: [],
-          favorite: false,
-          archived: false,
-          origin: 'custom',
-          officialBookId: null,
-          createdAt: now,
-          updatedAt: now,
-          version: 1,
-          deletedAt: null,
-        };
-        await db.customBooks.put(createdRecord);
+        const createdRecord = buildNormalizedSeedBookRecord(item, seedIndex, scope, now);
+        booksToPut.push(createdRecord);
         existingByTitle.set(key, createdRecord);
         // Tag transparente no Outbox para distinguir catálogo inicial (347 obras) de alterações pessoais
-        await enqueueSyncOutbox({
+        outboxEntries.push({
           scope,
           entityType: 'book',
-          entityId: id,
+          entityId: createdRecord.id,
           payload: { operation: 'upsert', source: 'library_import_seed' },
           version: 1,
         });
         added += 1;
       }
 
-      await db.meta.put({ key: markerKey, value: JSON.stringify({ added, merged, at: now }) });
+      if (cancelled) return;
+      await db.transaction('rw', db.customBooks, db.syncOutbox, db.meta, async () => {
+        if (booksToPut.length > 0) {
+          await db.customBooks.bulkPut(booksToPut);
+        }
+        if (outboxEntries.length > 0) {
+          await enqueueSyncOutboxBulk(outboxEntries);
+        }
+        await db.meta.put({ key: markerKey, value: JSON.stringify({ added, merged, at: now }) });
+      });
       await refreshAllData();
       if (added > 0 || merged > 0) {
         setToast(`Biblioteca importada: ${added} obra(s) nova(s), ${merged} mesclada(s).`);
@@ -504,7 +460,7 @@ export default function App() {
     };
     void importKindleLibrary();
     return () => { cancelled = true; };
-  }, [scope, refreshAllData]);
+  }, [scope, guestMigration?.hasLocalGuestData, refreshAllData]);
 
   // Apply theme & reading typography tokens to documentElement
   useEffect(() => {
@@ -900,6 +856,7 @@ export default function App() {
         }
 
         setSyncBusy(true);
+        setSyncProgressInfo(null);
         setSyncStatusOverride('syncing');
         setSyncMessage('Sincronizando planos, disciplinas, biblioteca e progresso com a nuvem…');
 
@@ -915,7 +872,16 @@ export default function App() {
               updatedAt: curPrefs.updatedAt,
             },
             activeUser,
-            { resetBackoff, isCancelled },
+            {
+              resetBackoff,
+              isCancelled,
+              onProgress: (event) => {
+                if (!isCancelled()) {
+                  setSyncProgressInfo(event);
+                  setSyncMessage(event.message);
+                }
+              },
+            },
           );
 
           if (isCancelled() || result.status === 'cancelled') {
@@ -926,7 +892,7 @@ export default function App() {
           setOutboxAudit(result.outboxAudit);
           setPendingOutboxCount(result.pendingRemaining);
 
-          // SÓ atualiza `lastSyncedAt` quando 100% da sincronização foi concluída sem pendências ou erros!
+          // SÓ atualiza `lastSyncedAt` e exibe mensagem final de sucesso quando 100% da sincronização foi concluída sem pendências ou erros!
           if (result.completedFullSync) {
             await patchPrefs({
               ...(result.profilePatch ?? {}),
@@ -936,9 +902,9 @@ export default function App() {
             await reload();
             setSyncStatusOverride('synced');
             setSyncMessage(
-              `Tudo atualizado: ${result.pushed} enviado(s), ${result.pulled} recebido(s).`,
+              'Seus dados estão sincronizados. Você pode continuar seus estudos em outro dispositivo utilizando a mesma conta Google.',
             );
-            setToast('Dados sincronizados com a nuvem.');
+            setToast('Seus dados estão sincronizados.');
           } else if (result.status === 'partial') {
             if (result.profilePatch) {
               await patchPrefs({
@@ -949,7 +915,7 @@ export default function App() {
             await reload();
             setSyncStatusOverride('partial');
             setSyncMessage(
-              `Sincronização parcial: ${result.pushed} enviado(s), ${result.pulled} recebido(s), ${result.pendingRemaining} pendente(s) e ${result.failedCount} erro(s).`,
+              `Sincronização parcial: ${result.pushed} enviado(s), ${result.pulled} recebido(s), ${result.pendingRemaining} pendente(s) e ${result.failedCount} erro(s). Abra "Detalhes dos erros" para ver a causa exata.`,
             );
           } else {
             await patchPrefs({
@@ -977,6 +943,7 @@ export default function App() {
         } finally {
           if (!isCancelled()) {
             setSyncBusy(false);
+            setSyncProgressInfo(null);
           }
         }
       },
@@ -1102,13 +1069,17 @@ export default function App() {
         const res = await migrateGuestDataToAccount(authUser.id, strategy);
         setGuestMigration(null);
         await refreshAllData();
-        setToast(
-          strategy === 'merge'
-            ? `${res.migratedCount} registro(s) locais mesclados com sua conta.`
-            : 'Mantendo os dados da conta na nuvem.',
-        );
+        if (strategy === 'merge') {
+          setToast(
+            res.alreadyMigrated
+              ? 'Os dados locais já haviam sido mesclados com sua conta.'
+              : `${res.migratedCount} registro(s) mesclados${res.skippedDuplicates > 0 ? ` (${res.skippedDuplicates} duplicata(s) evitada(s))` : ''}.`,
+          );
+        } else {
+          setToast('Mantendo os dados da conta na nuvem.');
+        }
         if (isOnline) {
-          await performSync();
+          await performSync({ resetBackoff: true });
         }
       } catch (e) {
         setSyncStatusOverride('error');
@@ -3158,6 +3129,7 @@ export default function App() {
               authError={oauthErrorNotice || (syncVisualState === 'error' ? syncMessage : '')}
               syncState={syncVisualState}
               syncMessage={syncMessage}
+              syncProgressInfo={syncProgressInfo}
               pendingOutboxCount={pendingOutboxCount}
               lastSyncReport={lastSyncReport}
               outboxAudit={outboxAudit}
@@ -3261,6 +3233,7 @@ export default function App() {
         authError={oauthErrorNotice}
         syncError={syncVisualState === 'error' ? syncMessage : ''}
         syncMessage={syncMessage}
+        syncProgressInfo={syncProgressInfo}
         lastSyncReport={lastSyncReport}
         outboxAudit={outboxAudit}
         prefs={prefs}

@@ -232,6 +232,11 @@ export type SyncOutboxItem = {
   retryCount: number;
   nextRetryAt: string | null;
   lastError: string | null;
+  lastErrorCode?: string | null;
+  lastErrorStatus?: number | null;
+  lastErrorCategory?: string | null;
+  lastErrorTable?: string | null;
+  lastErrorPermanent?: boolean;
   updatedAt: string;
   syncedAt: string | null;
 };
@@ -619,9 +624,58 @@ export async function enqueueSyncOutbox(
     retryCount: 0,
     nextRetryAt: null,
     lastError: null,
+    lastErrorCode: null,
+    lastErrorStatus: null,
+    lastErrorCategory: null,
+    lastErrorTable: null,
+    lastErrorPermanent: false,
     updatedAt: nowIso,
     syncedAt: null,
   });
+}
+
+export async function enqueueSyncOutboxBulk(
+  entries: Array<{
+    scope: string;
+    entityType: SyncEntityType;
+    entityId: string;
+    academicPlanId?: string | null;
+    payload: Record<string, unknown>;
+    version?: number;
+    deletedAt?: string | null;
+    isPrivateContent?: boolean;
+  }>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  const nowIso = new Date().toISOString();
+  const keys = entries.map(entry => outboxKey(entry.scope, entry.entityType, entry.entityId));
+  const existingRows = await db.syncOutbox.bulkGet(keys);
+  const rowsToPut: SyncOutboxItem[] = entries.map((entry, idx) => {
+    const existing = existingRows[idx];
+    const nextVersion = Math.max((existing?.version ?? 0) + 1, entry.version ?? 1);
+    return {
+      id: keys[idx],
+      scope: entry.scope,
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      academicPlanId: entry.academicPlanId ?? null,
+      payload: entry.payload,
+      version: nextVersion,
+      deletedAt: entry.deletedAt ?? null,
+      isPrivateContent: Boolean(entry.isPrivateContent),
+      retryCount: 0,
+      nextRetryAt: null,
+      lastError: null,
+      lastErrorCode: null,
+      lastErrorStatus: null,
+      lastErrorCategory: null,
+      lastErrorTable: null,
+      lastErrorPermanent: false,
+      updatedAt: nowIso,
+      syncedAt: null,
+    };
+  });
+  await db.syncOutbox.bulkPut(rowsToPut);
 }
 
 /**
@@ -645,10 +699,23 @@ export async function commitOutboxItemSynced(
       ...latest,
       syncedAt: syncedAtIso,
       lastError: null,
+      lastErrorCode: null,
+      lastErrorStatus: null,
+      lastErrorCategory: null,
+      lastErrorTable: null,
+      lastErrorPermanent: false,
       nextRetryAt: null,
     });
     return true;
   });
+}
+
+export interface OutboxFailureDetails {
+  code?: string | null;
+  httpStatus?: number | null;
+  category?: string | null;
+  table?: string | null;
+  isPermanent?: boolean;
 }
 
 export async function recordOutboxItemFailure(
@@ -656,7 +723,8 @@ export async function recordOutboxItemFailure(
   expectedVersion: number,
   expectedUpdatedAt: string,
   errorMessage: string,
-  nextRetryAtIso: string,
+  nextRetryAtIso: string | null,
+  details?: OutboxFailureDetails,
 ): Promise<boolean> {
   return db.transaction('rw', db.syncOutbox, async () => {
     const latest = await db.syncOutbox.get(id);
@@ -664,14 +732,36 @@ export async function recordOutboxItemFailure(
     if (latest.version !== expectedVersion || latest.updatedAt !== expectedUpdatedAt) {
       return false;
     }
+    const isPermanent = Boolean(details?.isPermanent);
     await db.syncOutbox.put({
       ...latest,
       retryCount: latest.retryCount + 1,
-      nextRetryAt: nextRetryAtIso,
+      // Erros permanentes (schema/coluna/constraint/RLS) interrompem loop automático, mantendo item preservado para retry manual
+      nextRetryAt: isPermanent ? null : nextRetryAtIso,
       lastError: errorMessage,
+      lastErrorCode: details?.code ?? null,
+      lastErrorStatus: details?.httpStatus ?? null,
+      lastErrorCategory: details?.category ?? null,
+      lastErrorTable: details?.table ?? null,
+      lastErrorPermanent: isPermanent,
     });
     return true;
   });
+}
+
+export interface OutboxErrorGroup {
+  key: string;
+  table: string;
+  entityType: SyncEntityType;
+  code: string | null;
+  httpStatus: number | null;
+  category: string;
+  message: string;
+  count: number;
+  sampleEntityId: string;
+  maxRetryCount: number;
+  earliestNextRetryAt: string | null;
+  isPermanent: boolean;
 }
 
 export interface OutboxAuditSummary {
@@ -679,12 +769,48 @@ export interface OutboxAuditSummary {
   eligibleNowCount: number;
   awaitingRetryCount: number;
   erroredCount: number;
+  permanentErrorCount: number;
   privateLocalOnlyCount: number;
   seedImportedCount: number;
   userPersonalCount: number;
+  booksPendingCount: number;
+  booksSyncedCount: number;
+  booksErroredCount: number;
   earliestNextRetryAt: string | null;
   byEntityType: Partial<Record<SyncEntityType, number>>;
-  sampleErrors: Array<{ entityType: SyncEntityType; entityId: string; lastError: string; retryCount: number }>;
+  errorGroups: OutboxErrorGroup[];
+  sampleErrors: Array<{
+    entityType: SyncEntityType;
+    entityId: string;
+    lastError: string;
+    retryCount: number;
+    code?: string | null;
+    httpStatus?: number | null;
+    category?: string | null;
+    table?: string | null;
+    isPermanent?: boolean;
+  }>;
+}
+
+export function resolvePostgresTableForSyncEntity(entityType: SyncEntityType): string {
+  switch (entityType) {
+    case 'academic_plan':
+      return 'academic_plans';
+    case 'subject':
+      return 'subjects';
+    case 'book':
+      return 'books';
+    case 'subject_book':
+      return 'subject_books';
+    case 'custom_lesson':
+      return 'custom_lessons';
+    case 'custom_assignment':
+      return 'custom_assignments';
+    case 'preferences':
+      return 'user_profiles';
+    default:
+      return 'user_progress';
+  }
 }
 
 export function isOutboxItemBlockedByPrivacy(
@@ -701,17 +827,22 @@ export function classifyOutboxItems(
   items: SyncOutboxItem[],
   privacy?: { allowPrivateNotesSync?: boolean; allowJournalSync?: boolean },
   nowMs = Date.now(),
+  totalActiveBooksCount?: number,
 ): OutboxAuditSummary {
   const unsynced = items.filter(item => !item.syncedAt);
   let eligibleNowCount = 0;
   let awaitingRetryCount = 0;
   let erroredCount = 0;
+  let permanentErrorCount = 0;
   let privateLocalOnlyCount = 0;
   let seedImportedCount = 0;
   let userPersonalCount = 0;
+  let booksPendingCount = 0;
+  let booksErroredCount = 0;
   let earliestRetryMs: number | null = null;
   const byEntityType: Partial<Record<SyncEntityType, number>> = {};
   const sampleErrors: OutboxAuditSummary['sampleErrors'] = [];
+  const errorGroupMap = new Map<string, OutboxErrorGroup>();
 
   for (const item of unsynced) {
     byEntityType[item.entityType] = (byEntityType[item.entityType] ?? 0) + 1;
@@ -728,16 +859,71 @@ export function classifyOutboxItems(
       continue;
     }
 
+    if (item.entityType === 'book') {
+      booksPendingCount++;
+    }
+
     if (item.lastError) {
       erroredCount++;
+      if (item.entityType === 'book') {
+        booksErroredCount++;
+      }
+      if (item.lastErrorPermanent) {
+        permanentErrorCount++;
+      }
+
+      const table = item.lastErrorTable || resolvePostgresTableForSyncEntity(item.entityType);
+      const code = item.lastErrorCode ?? null;
+      const httpStatus = item.lastErrorStatus ?? null;
+      const category = item.lastErrorCategory || 'unknown';
+      const groupKey = `${table}|${item.entityType}|${code ?? ''}|${httpStatus ?? ''}|${category}|${item.lastError}`;
+      const existingGroup = errorGroupMap.get(groupKey);
+      if (existingGroup) {
+        existingGroup.count += 1;
+        existingGroup.maxRetryCount = Math.max(existingGroup.maxRetryCount, item.retryCount);
+        existingGroup.isPermanent = existingGroup.isPermanent || Boolean(item.lastErrorPermanent);
+        if (
+          item.nextRetryAt &&
+          (!existingGroup.earliestNextRetryAt || item.nextRetryAt < existingGroup.earliestNextRetryAt)
+        ) {
+          existingGroup.earliestNextRetryAt = item.nextRetryAt;
+        }
+      } else {
+        errorGroupMap.set(groupKey, {
+          key: groupKey,
+          table,
+          entityType: item.entityType,
+          code,
+          httpStatus,
+          category,
+          message: item.lastError,
+          count: 1,
+          sampleEntityId: item.entityId,
+          maxRetryCount: item.retryCount,
+          earliestNextRetryAt: item.nextRetryAt ?? null,
+          isPermanent: Boolean(item.lastErrorPermanent),
+        });
+      }
+
       if (sampleErrors.length < 10) {
         sampleErrors.push({
           entityType: item.entityType,
           entityId: item.entityId,
           lastError: item.lastError,
           retryCount: item.retryCount,
+          code,
+          httpStatus,
+          category,
+          table,
+          isPermanent: Boolean(item.lastErrorPermanent),
         });
       }
+    }
+
+    if (item.lastErrorPermanent) {
+      // Itens com erro permanente aguardam ação/retry manual (não ficam em loop infinito automático)
+      awaitingRetryCount++;
+      continue;
     }
 
     const retryMs = item.nextRetryAt ? Date.parse(item.nextRetryAt) : Number.NaN;
@@ -751,16 +937,29 @@ export function classifyOutboxItems(
     }
   }
 
+  const syncedBookOutboxCount = items.filter(item => item.entityType === 'book' && Boolean(item.syncedAt)).length;
+  const booksSyncedCount =
+    typeof totalActiveBooksCount === 'number'
+      ? Math.max(0, totalActiveBooksCount - booksPendingCount)
+      : syncedBookOutboxCount;
+
+  const errorGroups = Array.from(errorGroupMap.values()).sort((a, b) => b.count - a.count);
+
   return {
     totalUnsynced: unsynced.length,
     eligibleNowCount,
     awaitingRetryCount,
     erroredCount,
+    permanentErrorCount,
     privateLocalOnlyCount,
     seedImportedCount,
     userPersonalCount,
+    booksPendingCount,
+    booksSyncedCount,
+    booksErroredCount,
     earliestNextRetryAt: earliestRetryMs !== null ? new Date(earliestRetryMs).toISOString() : null,
     byEntityType,
+    errorGroups,
     sampleErrors,
   };
 }
@@ -769,20 +968,35 @@ export async function inspectOutboxAudit(
   scope: string,
   privacy?: { allowPrivateNotesSync?: boolean; allowJournalSync?: boolean },
 ): Promise<OutboxAuditSummary> {
-  const items = await db.syncOutbox.where('scope').equals(scope).toArray();
-  return classifyOutboxItems(items, privacy);
+  const [items, totalSyncableActiveBooks] = await Promise.all([
+    db.syncOutbox.where('scope').equals(scope).toArray(),
+    scope === 'guest'
+      ? Promise.resolve(0)
+      : db.customBooks
+          .where('scope')
+          .equals(scope)
+          .filter(b => !b.deletedAt && b.origin !== 'official_override')
+          .count(),
+  ]);
+  return classifyOutboxItems(items, privacy, Date.now(), totalSyncableActiveBooks);
 }
 
 export async function resetOutboxRetryBackoff(scope: string): Promise<number> {
   const items = await db.syncOutbox.where('scope').equals(scope).toArray();
-  let updated = 0;
+  const toUpdate: SyncOutboxItem[] = [];
   for (const item of items) {
-    if (!item.syncedAt && item.nextRetryAt) {
-      await db.syncOutbox.put({ ...item, nextRetryAt: null });
-      updated++;
+    if (!item.syncedAt && (item.nextRetryAt || item.lastErrorPermanent)) {
+      toUpdate.push({
+        ...item,
+        nextRetryAt: null,
+        lastErrorPermanent: false,
+      });
     }
   }
-  return updated;
+  if (toUpdate.length > 0) {
+    await db.syncOutbox.bulkPut(toUpdate);
+  }
+  return toUpdate.length;
 }
 
 export async function getPendingOutboxCount(
@@ -968,7 +1182,7 @@ export async function exportFullScopeBackup(scope: string): Promise<Record<strin
 
   return {
     schemaVersion: 4,
-    appVersion: '4.5.0',
+    appVersion: '4.5.2',
     exportedAt: new Date().toISOString(),
     scope,
     preferences,

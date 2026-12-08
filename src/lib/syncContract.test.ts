@@ -135,8 +135,8 @@ test('Web and Android sync contracts target identical composite PK on_conflict=u
   // Verify safe PWA cache versioning without deleting IndexedDB
   const viteConfig = fs.readFileSync(path.resolve('vite.config.ts'), 'utf8');
   assert.ok(
-    viteConfig.includes("cacheId: 'plano-teologico-v4-5-1-auth-hotfix'"),
-    'vite.config.ts must version Workbox cacheId to 4.5.1-auth-hotfix',
+    viteConfig.includes("cacheId: 'plano-teologico-v4-5-2-sync-recovery'"),
+    'vite.config.ts must version Workbox cacheId to 4.5.2-sync-recovery',
   );
   assert.ok(viteConfig.includes('cleanupOutdatedCaches: true'), 'vite.config.ts must clean up outdated static caches');
   assert.ok(viteConfig.includes('navigateFallbackDenylist'), 'vite.config.ts must exclude auth/api routes from SW fallback');
@@ -573,8 +573,8 @@ test('Hotfix 4.5.1: resolveCloudConfig enforces RUNTIME > ENV > FALLBACK priorit
     resolveCloudConfig,
   } = await import('../config/cloudConfig');
 
-  assert.equal(APP_VERSION, '4.5.1');
-  assert.equal(BUILD_ID, '4.5.1-auth-hotfix');
+  assert.equal(APP_VERSION, '4.5.2');
+  assert.equal(BUILD_ID, '4.5.2-sync-recovery');
 
   // 1. Clean build with empty ENV (like AI Studio/Cloud Run without .env) -> resolves via FALLBACK
   const fallbackRes = resolveCloudConfig({ runtime: {}, env: {} });

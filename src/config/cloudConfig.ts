@@ -6,8 +6,8 @@ import {
   type SupabasePublicKeyFormat,
 } from '../lib/supabaseConfig';
 
-export const APP_VERSION = '4.5.1';
-export const BUILD_ID = '4.5.1-auth-hotfix';
+export const APP_VERSION = '4.5.2';
+export const BUILD_ID = '4.5.2-sync-recovery';
 
 /**
  * Configuração pública oficial do projeto Plano Teológico (Web + Android).

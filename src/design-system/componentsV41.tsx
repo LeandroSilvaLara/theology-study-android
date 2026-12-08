@@ -56,6 +56,10 @@ import type {
   UserWebPreferences,
 } from '../lib/db';
 import {
+  buildSanitizedSyncDiagnosticReport,
+  type SanitizedErrorGroupInput,
+} from '../lib/bookSyncNormalizer';
+import {
   APP_VERSION,
   BUILD_ID,
   buildExternalGoogleAuthUrl,
@@ -73,6 +77,7 @@ import {
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
   type GuestMigrationSummary,
+  type SyncBatchProgressEvent,
   type SyncExecutionResult,
 } from '../lib/supabase';
 import {
@@ -714,6 +719,7 @@ export function TheologySyncDialog({
   authError,
   syncError,
   syncMessage,
+  syncProgressInfo,
   lastSyncReport,
   outboxAudit,
   prefs,
@@ -740,6 +746,7 @@ export function TheologySyncDialog({
   authError?: string;
   syncError: string;
   syncMessage?: string;
+  syncProgressInfo?: SyncBatchProgressEvent | null;
   lastSyncReport?: SyncExecutionResult | null;
   outboxAudit?: OutboxAuditSummary | null;
   prefs: UserWebPreferences;
@@ -756,6 +763,8 @@ export function TheologySyncDialog({
   onUpdatePrefs: (patch: Partial<UserWebPreferences>) => void;
 }) {
   const [showDetails, setShowDetails] = useState(false);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [reportCopied, setReportCopied] = useState(false);
   const [showTechDiagnostics, setShowTechDiagnostics] = useState(false);
   const [testingConnection, setTestingConnection] = useState(false);
   const [authDiagnostics, setAuthDiagnostics] = useState<AuthRuntimeDiagnostics>(() =>
@@ -820,6 +829,88 @@ export function TheologySyncDialog({
   const needsRetryAction =
     Boolean(user) &&
     (state === 'error' || state === 'partial' || erroredCount > 0 || awaitingRetryCount > 0);
+
+  const groupedErrors: SanitizedErrorGroupInput[] = useMemo(() => {
+    if (outboxAudit?.errorGroups && outboxAudit.errorGroups.length > 0) {
+      return outboxAudit.errorGroups.map((g) => ({
+        table: g.table,
+        entityType: g.entityType,
+        code: g.code,
+        httpStatus: g.httpStatus,
+        category: g.category,
+        message: g.message,
+        count: g.count,
+        sampleEntityId: g.sampleEntityId,
+        maxRetryCount: g.maxRetryCount,
+        earliestNextRetryAt: g.earliestNextRetryAt,
+        isPermanent: g.isPermanent,
+      }));
+    }
+    const reportErrors = lastSyncReport?.errors ?? [];
+    if (reportErrors.length === 0) return [];
+    const map = new Map<string, SanitizedErrorGroupInput>();
+    for (const err of reportErrors) {
+      const table = err.table || err.entityType;
+      const key = `${table}|${err.entityType}|${err.code ?? ''}|${err.httpStatus ?? ''}|${err.category}|${err.message}`;
+      const prev = map.get(key);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        map.set(key, {
+          table,
+          entityType: err.entityType,
+          code: err.code ?? null,
+          httpStatus: err.httpStatus ?? null,
+          category: err.category,
+          message: err.message,
+          count: 1,
+          sampleEntityId: err.entityId,
+          maxRetryCount: 1,
+          earliestNextRetryAt: outboxAudit?.earliestNextRetryAt ?? null,
+          isPermanent: Boolean(err.isPermanent),
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count);
+  }, [outboxAudit, lastSyncReport]);
+
+  useEffect(() => {
+    if (open && erroredCount > 0) {
+      setShowErrorDetails(true);
+    }
+  }, [open, erroredCount]);
+
+  const handleCopyTechnicalReport = async () => {
+    const reportJson = buildSanitizedSyncDiagnosticReport({
+      appVersion: APP_VERSION,
+      buildId: BUILD_ID,
+      environmentLabel: detectRuntimeEnvironmentLabel(),
+      currentUrl: getSanitizedCurrentAppUrl() || 'N/A',
+      cloudConfigSource,
+      isOnline,
+      isAuthenticated: Boolean(user),
+      syncState: state,
+      lastSyncedAt,
+      pendingEligible: outboxAudit?.eligibleNowCount ?? lastSyncReport?.pendingEligible ?? 0,
+      awaitingRetry: awaitingRetryCount,
+      erroredCount,
+      permanentErrorCount: outboxAudit?.permanentErrorCount ?? 0,
+      booksPendingCount: outboxAudit?.booksPendingCount ?? 0,
+      booksSyncedCount: outboxAudit?.booksSyncedCount ?? 0,
+      booksErroredCount: outboxAudit?.booksErroredCount ?? 0,
+      byEntityType: (outboxAudit?.byEntityType ?? {}) as Record<string, number | undefined>,
+      errorGroups: groupedErrors,
+    });
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(reportJson);
+      }
+      setReportCopied(true);
+      window.setTimeout(() => setReportCopied(false), 2600);
+    } catch {
+      setReportCopied(false);
+    }
+  };
 
   return (
     <TheologyDialog
@@ -1030,6 +1121,49 @@ export function TheologySyncDialog({
             </div>
           </div>
 
+          {state === 'syncing' && syncProgressInfo && syncProgressInfo.total > 0 && (
+            <div
+              data-testid="sync-progress-banner"
+              className="th-stack-xs"
+              style={{
+                padding: '10px 12px',
+                borderRadius: 10,
+                background: 'var(--ds-academic-subtle)',
+                border: '1px solid var(--ds-border)',
+              }}
+            >
+              <div className="th-between">
+                <span className="t-label-md" style={{ color: 'var(--ds-text-primary)' }}>
+                  {syncProgressInfo.message}
+                </span>
+                <strong className="t-label-md tabular-nums">
+                  {Math.min(100, Math.round((syncProgressInfo.processed / syncProgressInfo.total) * 100))}%
+                </strong>
+              </div>
+              <div
+                style={{
+                  height: 6,
+                  borderRadius: 999,
+                  background: 'var(--ds-border-subtle)',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${Math.min(100, Math.round((syncProgressInfo.processed / syncProgressInfo.total) * 100))}%`,
+                    background: 'var(--ds-academic)',
+                    transition: 'width 180ms ease-out',
+                  }}
+                />
+              </div>
+              <span className="t-body-sm tabular-nums" style={{ color: 'var(--ds-text-secondary)' }}>
+                Lote {syncProgressInfo.batchIndex} de {syncProgressInfo.totalBatches} · {syncProgressInfo.pushed} enviado(s)
+                {syncProgressInfo.failed > 0 ? ` · ${syncProgressInfo.failed} falha(s)` : ''}
+              </span>
+            </div>
+          )}
+
           {syncMessage && !syncError && (
             <p
               className="t-body-sm"
@@ -1039,6 +1173,130 @@ export function TheologySyncDialog({
             >
               {syncMessage}
             </p>
+          )}
+        </div>
+
+        {/* 2B. Detalhes dos erros agrupados + Relatório técnico sanitizado (Hotfix 4.5.2) */}
+        <div
+          data-testid="sync-error-details-section"
+          style={{
+            borderRadius: 12,
+            border: `1px solid ${erroredCount > 0 ? 'var(--ds-error)' : 'var(--ds-border-subtle)'}`,
+            background: 'var(--ds-surface)',
+            overflow: 'hidden',
+          }}
+        >
+          <button
+            type="button"
+            data-testid="sync-error-details-toggle"
+            onClick={() => setShowErrorDetails(prev => !prev)}
+            className="th-between"
+            style={{
+              width: '100%',
+              padding: '10px 14px',
+              background: erroredCount > 0 ? 'var(--ds-error-subtle)' : 'transparent',
+              border: 0,
+              cursor: 'pointer',
+              color: erroredCount > 0 ? 'var(--ds-error)' : 'var(--ds-text-primary)',
+            }}
+          >
+            <div className="th-row" style={{ gap: 8 }}>
+              <span className="t-label-lg">Detalhes dos erros</span>
+              <TheologyBadge tone={erroredCount > 0 ? 'error' : 'success'}>
+                {erroredCount > 0 ? `${erroredCount} ocorrência(s)` : 'Sem erros'}
+              </TheologyBadge>
+            </div>
+            {showErrorDetails ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
+
+          {showErrorDetails && (
+            <div
+              data-testid="sync-error-details-panel"
+              className="th-stack-sm"
+              style={{ padding: '12px 14px 14px', borderTop: '1px solid var(--ds-border-subtle)' }}
+            >
+              <div className="th-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="th-row-wrap" style={{ gap: 8 }}>
+                  <TheologyBadge tone="neutral">
+                    Livros sincronizados: {outboxAudit?.booksSyncedCount ?? 0}
+                  </TheologyBadge>
+                  <TheologyBadge tone={(outboxAudit?.booksPendingCount ?? 0) > 0 ? 'warning' : 'neutral'}>
+                    Livros pendentes: {outboxAudit?.booksPendingCount ?? 0}
+                  </TheologyBadge>
+                  <TheologyBadge tone={(outboxAudit?.booksErroredCount ?? 0) > 0 ? 'error' : 'neutral'}>
+                    Livros com erro: {outboxAudit?.booksErroredCount ?? 0}
+                  </TheologyBadge>
+                </div>
+                <TheologyOutlinedButton
+                  size="sm"
+                  data-testid="copy-sync-error-report-btn"
+                  icon={reportCopied ? <Check size={14} /> : <Copy size={14} />}
+                  onClick={() => void handleCopyTechnicalReport()}
+                >
+                  {reportCopied ? 'Relatório copiado' : 'Copiar relatório técnico'}
+                </TheologyOutlinedButton>
+              </div>
+
+              {groupedErrors.length === 0 ? (
+                <p className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Nenhum erro de sincronização registrado nesta conta. Build ativo: <strong>{BUILD_ID}</strong>.
+                </p>
+              ) : (
+                <div className="th-stack-xs" style={{ maxHeight: 240, overflowY: 'auto' }}>
+                  {groupedErrors.map((group, idx) => (
+                    <div
+                      key={`${group.table}-${group.entityType}-${group.code ?? 'none'}-${idx}`}
+                      className="th-stack-xs"
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 10,
+                        background: 'var(--ds-error-subtle)',
+                        border: '1px solid var(--ds-border-subtle)',
+                        color: 'var(--ds-text-primary)',
+                      }}
+                    >
+                      <div className="th-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        <strong className="t-label-lg" style={{ color: 'var(--ds-error)' }}>
+                          Tabela: {group.table} · {SYNC_ENTITY_LABELS[group.entityType] ?? group.entityType}
+                        </strong>
+                        <TheologyBadge tone="error">{group.count} registro(s)</TheologyBadge>
+                      </div>
+                      <div className="ds-grid-2" style={{ gap: 6 }}>
+                        <span className="t-body-sm">
+                          Código: <strong>{group.code ?? 'N/A'}</strong> · HTTP:{' '}
+                          <strong>{group.httpStatus ?? 'N/A'}</strong>
+                        </span>
+                        <span className="t-body-sm">
+                          Categoria: <strong>{group.category}</strong> ·{' '}
+                          {group.isPermanent ? 'Erro permanente (retry manual)' : 'Temporário'}
+                        </span>
+                        <span className="t-body-sm">
+                          Tentativas: <strong className="tabular-nums">{group.maxRetryCount}</strong> · Build:{' '}
+                          <strong>{BUILD_ID}</strong>
+                        </span>
+                        <span className="t-body-sm">
+                          Próxima tentativa:{' '}
+                          <strong>
+                            {group.isPermanent
+                              ? 'Aguardando correção / retry manual'
+                              : group.earliestNextRetryAt
+                                ? new Date(group.earliestNextRetryAt).toLocaleTimeString('pt-BR')
+                                : 'Imediata'}
+                          </strong>
+                        </span>
+                      </div>
+                      <p className="t-body-sm" style={{ color: 'var(--ds-error)', wordBreak: 'break-word' }}>
+                        <strong>1º erro representativo ({group.sampleEntityId}):</strong> {group.message}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <p className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
+                O relatório copiado é sanitizado automaticamente e nunca inclui tokens, segredos ou anotações privadas.
+              </p>
+            </div>
           )}
         </div>
 

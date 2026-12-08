@@ -35,7 +35,7 @@ export default defineConfig(({ mode }) => {
           ]
         },
         workbox: {
-          cacheId: 'plano-teologico-v4-5-1-auth-hotfix',
+          cacheId: 'plano-teologico-v4-5-2-sync-recovery',
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,

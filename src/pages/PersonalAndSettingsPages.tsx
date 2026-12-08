@@ -3,9 +3,11 @@ import {
   ArrowUpRight,
   Award,
   Bookmark,
+  Check,
   CheckCircle2,
   Cloud,
   CloudOff,
+  Copy,
   Download,
   FileSpreadsheet,
   FileText,
@@ -66,10 +68,17 @@ import type {
 } from '../lib/db';
 import type { UnifiedLessonItem } from '../lib/planEngine';
 import type { AnalyticsSnapshot } from '../lib/studyEngines';
+import { buildSanitizedSyncDiagnosticReport } from '../lib/bookSyncNormalizer';
 import {
+  APP_VERSION,
+  BUILD_ID,
+  cloudConfigSource,
   cloudConfigured,
+  detectRuntimeEnvironmentLabel,
+  getSanitizedCurrentAppUrl,
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
+  type SyncBatchProgressEvent,
   type SyncExecutionResult,
 } from '../lib/supabase';
 
@@ -778,6 +787,7 @@ export function SyncSettingsPage({
   authError,
   syncState,
   syncMessage,
+  syncProgressInfo,
   pendingOutboxCount,
   lastSyncReport,
   outboxAudit,
@@ -798,6 +808,7 @@ export function SyncSettingsPage({
   authError?: string;
   syncState: CloudSyncVisualState;
   syncMessage: string;
+  syncProgressInfo?: SyncBatchProgressEvent | null;
   pendingOutboxCount: number;
   lastSyncReport?: SyncExecutionResult | null;
   outboxAudit?: OutboxAuditSummary | null;
@@ -814,6 +825,7 @@ export function SyncSettingsPage({
   deleteAccount: () => Promise<void>;
   onSavePrefs: (patch: Partial<UserWebPreferences>) => Promise<void>;
 }) {
+  const [reportCopied, setReportCopied] = useState(false);
   const badgeTone =
     syncState === 'synced'
       ? 'success'
@@ -897,6 +909,12 @@ export function SyncSettingsPage({
               </strong>
             </div>
             <div className="th-between">
+              <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Biblioteca sincronizada / pendente</span>
+              <strong className="t-body-sm tabular-nums">
+                {outboxAudit?.booksSyncedCount ?? 0} sincronizado(s) · {outboxAudit?.booksPendingCount ?? 0} pendente(s)
+              </strong>
+            </div>
+            <div className="th-between">
               <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Privados apenas no dispositivo</span>
               <strong className="t-body-sm tabular-nums">{privateLocalCount}</strong>
             </div>
@@ -906,6 +924,86 @@ export function SyncSettingsPage({
                 <strong className="t-body-sm tabular-nums" style={{ color: 'var(--ds-error)' }}>
                   {erroredCount}
                 </strong>
+              </div>
+            )}
+
+            {syncState === 'syncing' && syncProgressInfo && syncProgressInfo.total > 0 && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--ds-academic-subtle)',
+                  border: '1px solid var(--ds-border)',
+                }}
+                className="th-stack-xs"
+              >
+                <span className="t-body-sm">{syncProgressInfo.message}</span>
+                <div style={{ height: 5, borderRadius: 999, background: 'var(--ds-border-subtle)', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      height: '100%',
+                      width: `${Math.min(100, Math.round((syncProgressInfo.processed / syncProgressInfo.total) * 100))}%`,
+                      background: 'var(--ds-academic)',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {erroredCount > 0 && (outboxAudit?.errorGroups?.length ?? 0) > 0 && (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: 'var(--ds-error-subtle)',
+                  border: '1px solid var(--ds-border-subtle)',
+                }}
+                className="th-stack-xs"
+              >
+                <div className="th-between" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <strong className="t-label-md" style={{ color: 'var(--ds-error)' }}>
+                    Detalhes dos erros ({outboxAudit?.errorGroups[0]?.table} · {outboxAudit?.errorGroups[0]?.code ?? 'N/A'})
+                  </strong>
+                  <TheologyOutlinedButton
+                    size="sm"
+                    data-testid="settings-copy-sync-report-btn"
+                    icon={reportCopied ? <Check size={13} /> : <Copy size={13} />}
+                    onClick={async () => {
+                      const json = buildSanitizedSyncDiagnosticReport({
+                        appVersion: APP_VERSION,
+                        buildId: BUILD_ID,
+                        environmentLabel: detectRuntimeEnvironmentLabel(),
+                        currentUrl: getSanitizedCurrentAppUrl() || 'N/A',
+                        cloudConfigSource,
+                        isOnline: typeof navigator === 'undefined' ? true : navigator.onLine,
+                        isAuthenticated: Boolean(authUser),
+                        syncState,
+                        lastSyncedAt: prefs.lastSyncedAt,
+                        pendingEligible: outboxAudit?.eligibleNowCount ?? 0,
+                        awaitingRetry: outboxAudit?.awaitingRetryCount ?? 0,
+                        erroredCount,
+                        permanentErrorCount: outboxAudit?.permanentErrorCount ?? 0,
+                        booksPendingCount: outboxAudit?.booksPendingCount ?? 0,
+                        booksSyncedCount: outboxAudit?.booksSyncedCount ?? 0,
+                        booksErroredCount: outboxAudit?.booksErroredCount ?? 0,
+                        byEntityType: (outboxAudit?.byEntityType ?? {}) as Record<string, number | undefined>,
+                        errorGroups: outboxAudit?.errorGroups ?? [],
+                      });
+                      try {
+                        await navigator.clipboard?.writeText(json);
+                        setReportCopied(true);
+                        window.setTimeout(() => setReportCopied(false), 2600);
+                      } catch {
+                        setReportCopied(false);
+                      }
+                    }}
+                  >
+                    {reportCopied ? 'Relatório copiado' : 'Copiar relatório técnico'}
+                  </TheologyOutlinedButton>
+                </div>
+                <p className="t-body-sm" style={{ color: 'var(--ds-error)', wordBreak: 'break-word' }}>
+                  {outboxAudit?.errorGroups[0]?.count} registro(s): {outboxAudit?.errorGroups[0]?.message}
+                </p>
               </div>
             )}
 
