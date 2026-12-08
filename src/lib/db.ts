@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type { ThemeMode } from '../design-system/tokens';
+import { resolveHistoricalOutboxErrorMetadata } from './bookSyncNormalizer';
 
 export type EntityType = 'lesson' | 'devotional' | 'assignment' | 'book';
 
@@ -863,25 +864,34 @@ export function classifyOutboxItems(
       booksPendingCount++;
     }
 
+    let effectiveIsPermanent = Boolean(item.lastErrorPermanent);
+
     if (item.lastError) {
       erroredCount++;
       if (item.entityType === 'book') {
         booksErroredCount++;
       }
-      if (item.lastErrorPermanent) {
+
+      const resolvedErr = resolveHistoricalOutboxErrorMetadata(item);
+      effectiveIsPermanent = resolvedErr.isPermanent;
+      if (effectiveIsPermanent) {
         permanentErrorCount++;
       }
 
       const table = item.lastErrorTable || resolvePostgresTableForSyncEntity(item.entityType);
-      const code = item.lastErrorCode ?? null;
-      const httpStatus = item.lastErrorStatus ?? null;
-      const category = item.lastErrorCategory || 'unknown';
-      const groupKey = `${table}|${item.entityType}|${code ?? ''}|${httpStatus ?? ''}|${category}|${item.lastError}`;
+      const code = resolvedErr.code;
+      const httpStatus = resolvedErr.httpStatus;
+      const category = resolvedErr.category;
+      // Agrupa erros históricos e novos de mesma coluna/schema sob o mesmo grupo missing_column + código
+      const groupKey =
+        category === 'missing_column'
+          ? `${table}|${item.entityType}|${code ?? 'PGRST204'}|${category}`
+          : `${table}|${item.entityType}|${code ?? ''}|${httpStatus ?? ''}|${category}|${item.lastError}`;
       const existingGroup = errorGroupMap.get(groupKey);
       if (existingGroup) {
         existingGroup.count += 1;
         existingGroup.maxRetryCount = Math.max(existingGroup.maxRetryCount, item.retryCount);
-        existingGroup.isPermanent = existingGroup.isPermanent || Boolean(item.lastErrorPermanent);
+        existingGroup.isPermanent = existingGroup.isPermanent || effectiveIsPermanent;
         if (
           item.nextRetryAt &&
           (!existingGroup.earliestNextRetryAt || item.nextRetryAt < existingGroup.earliestNextRetryAt)
@@ -901,7 +911,7 @@ export function classifyOutboxItems(
           sampleEntityId: item.entityId,
           maxRetryCount: item.retryCount,
           earliestNextRetryAt: item.nextRetryAt ?? null,
-          isPermanent: Boolean(item.lastErrorPermanent),
+          isPermanent: effectiveIsPermanent,
         });
       }
 
@@ -915,13 +925,13 @@ export function classifyOutboxItems(
           httpStatus,
           category,
           table,
-          isPermanent: Boolean(item.lastErrorPermanent),
+          isPermanent: effectiveIsPermanent,
         });
       }
     }
 
-    if (item.lastErrorPermanent) {
-      // Itens com erro permanente aguardam ação/retry manual (não ficam em loop infinito automático)
+    if (effectiveIsPermanent) {
+      // Itens com erro permanente aguardam validação/retry manual explícito (não ficam em loop infinito automático)
       awaitingRetryCount++;
       continue;
     }
@@ -981,22 +991,120 @@ export async function inspectOutboxAudit(
   return classifyOutboxItems(items, privacy, Date.now(), totalSyncableActiveBooks);
 }
 
-export async function resetOutboxRetryBackoff(scope: string): Promise<number> {
-  const items = await db.syncOutbox.where('scope').equals(scope).toArray();
+/**
+ * Reclassifica em memória (sem alterar id, scope, payload, version ou updatedAt) itens legados da Outbox
+ * cujas mensagens de erro indicam `missing_column` (ex.: "Could not find the column in the schema cache")
+ * mas que foram persistidos anteriormente sem código `PGRST204` ou com categoria `unknown`.
+ */
+export function buildReclassifiedLegacyOutboxItems(items: SyncOutboxItem[]): SyncOutboxItem[] {
   const toUpdate: SyncOutboxItem[] = [];
   for (const item of items) {
-    if (!item.syncedAt && (item.nextRetryAt || item.lastErrorPermanent)) {
-      toUpdate.push({
-        ...item,
-        nextRetryAt: null,
-        lastErrorPermanent: false,
-      });
+    if (item.syncedAt || !item.lastError) continue;
+    const resolved = resolveHistoricalOutboxErrorMetadata(item);
+    if (!resolved.wasReclassifiedFromLegacy) continue;
+    toUpdate.push({
+      ...item,
+      lastErrorCode: resolved.code,
+      lastErrorStatus: resolved.httpStatus,
+      lastErrorCategory: resolved.category,
+      lastErrorTable: item.lastErrorTable || resolvePostgresTableForSyncEntity(item.entityType),
+      lastErrorPermanent: resolved.isPermanent,
+      nextRetryAt: resolved.isPermanent ? null : item.nextRetryAt,
+    });
+  }
+  return toUpdate;
+}
+
+export async function reclassifyLegacyOutboxErrors(scope: string): Promise<number> {
+  return db.transaction('rw', db.syncOutbox, async () => {
+    const items = await db.syncOutbox.where('scope').equals(scope).toArray();
+    const toUpdate = buildReclassifiedLegacyOutboxItems(items);
+    if (toUpdate.length > 0) {
+      await db.syncOutbox.bulkPut(toUpdate);
+    }
+    return toUpdate.length;
+  });
+}
+
+export interface OutboxRecoveryReactivationPlan {
+  toUpdate: SyncOutboxItem[];
+  recoveredCount: number;
+  recoveredBookCount: number;
+}
+
+/**
+ * Reativa registros existentes da Outbox para reprocessamento controlado SEM recriar, duplicar
+ * ou alterar `id`, `scope`, `entityType`, `entityId`, `academicPlanId`, `payload`, `version`,
+ * `deletedAt`, `isPrivateContent`, `updatedAt` ou `syncedAt`.
+ */
+export function buildReactivatedOutboxItems(
+  items: SyncOutboxItem[],
+  options?: { onlyEntityTypes?: SyncEntityType[]; includePermanent?: boolean },
+): OutboxRecoveryReactivationPlan {
+  const allowedTypes = options?.onlyEntityTypes ? new Set(options.onlyEntityTypes) : null;
+  const includePermanent = options?.includePermanent ?? true;
+  const toUpdate: SyncOutboxItem[] = [];
+  let recoveredBookCount = 0;
+
+  for (const item of items) {
+    if (item.syncedAt) continue;
+    if (allowedTypes && !allowedTypes.has(item.entityType)) continue;
+
+    const resolvedErr = item.lastError ? resolveHistoricalOutboxErrorMetadata(item) : null;
+    const isPermanent = Boolean(item.lastErrorPermanent) || Boolean(resolvedErr?.isPermanent);
+    if (isPermanent && !includePermanent) continue;
+
+    const needsRecovery = Boolean(
+      item.nextRetryAt ||
+        item.lastErrorPermanent ||
+        item.lastError ||
+        item.lastErrorCode ||
+        item.lastErrorCategory,
+    );
+    if (!needsRecovery) continue;
+
+    toUpdate.push({
+      ...item,
+      nextRetryAt: null,
+      lastError: null,
+      lastErrorCode: null,
+      lastErrorStatus: null,
+      lastErrorCategory: null,
+      lastErrorTable: null,
+      lastErrorPermanent: false,
+    });
+    if (item.entityType === 'book') {
+      recoveredBookCount++;
     }
   }
-  if (toUpdate.length > 0) {
-    await db.syncOutbox.bulkPut(toUpdate);
-  }
-  return toUpdate.length;
+
+  return {
+    toUpdate,
+    recoveredCount: toUpdate.length,
+    recoveredBookCount,
+  };
+}
+
+export async function reactivateOutboxForRecovery(
+  scope: string,
+  options?: { onlyEntityTypes?: SyncEntityType[]; includePermanent?: boolean },
+): Promise<{ recoveredCount: number; recoveredBookCount: number }> {
+  return db.transaction('rw', db.syncOutbox, async () => {
+    const items = await db.syncOutbox.where('scope').equals(scope).toArray();
+    const plan = buildReactivatedOutboxItems(items, options);
+    if (plan.toUpdate.length > 0) {
+      await db.syncOutbox.bulkPut(plan.toUpdate);
+    }
+    return {
+      recoveredCount: plan.recoveredCount,
+      recoveredBookCount: plan.recoveredBookCount,
+    };
+  });
+}
+
+export async function resetOutboxRetryBackoff(scope: string): Promise<number> {
+  const result = await reactivateOutboxForRecovery(scope, { includePermanent: true });
+  return result.recoveredCount;
 }
 
 export async function getPendingOutboxCount(

@@ -9,9 +9,10 @@ import {
   getSyncCursor,
   inspectOutboxAudit,
   OFFICIAL_PLAN_2027_ID,
+  reactivateOutboxForRecovery,
+  reclassifyLegacyOutboxErrors,
   recordKey,
   recordOutboxItemFailure,
-  resetOutboxRetryBackoff,
   resolvePostgresTableForSyncEntity,
   scopedKey,
   setSyncCursor,
@@ -42,13 +43,16 @@ import {
 import {
   SYNC_BATCH_SIZE,
   classifyDetailedSyncError,
+  evaluateBooksSchemaProbeResult,
   executeResilientBatchUpsert,
   normalizeBookDedupeKey,
   normalizeBookRecordForSync,
   normalizeIsbnKey,
+  resolveHistoricalOutboxErrorMetadata,
   sanitizeIsoTimestampOrNull,
   sanitizeRequiredIsoTimestamp,
   validateBookUpsertRowForPostgres,
+  type BooksSchemaProbeResult,
   type DetailedSyncErrorCategory,
   type PostgresBookUpsertRow,
   type SyncBatchProgressEvent,
@@ -102,6 +106,7 @@ export interface AuthRuntimeDiagnostics {
   lastGoogleButtonActionAt: string | null;
   lastOAuthError: string | null;
   lastConnectionTest: SupabaseConnectionTestResult | null;
+  lastBooksSchemaProbe: BooksSchemaProbeResult | null;
 }
 
 const authDiagnosticsState: AuthRuntimeDiagnostics = {
@@ -109,6 +114,7 @@ const authDiagnosticsState: AuthRuntimeDiagnostics = {
   lastGoogleButtonActionAt: null,
   lastOAuthError: supabaseConfigError,
   lastConnectionTest: null,
+  lastBooksSchemaProbe: null,
 };
 
 const authDiagnosticsListeners = new Set<() => void>();
@@ -215,6 +221,20 @@ export async function testSupabaseConnection(): Promise<SupabaseConnectionTestRe
     };
     authDiagnosticsState.lastConnectionTest = result;
     notifyAuthDiagnostics();
+
+    // Se já existir uma sessão Google autenticada, verifica também se `public.books.book_format` está disponível no PostgREST
+    if (result.ok && supabase) {
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        const activeUserId = sessionData.session?.user?.id;
+        if (activeUserId) {
+          await verifyBooksSchemaBookFormatAvailable(activeUserId);
+        }
+      } catch {
+        // Probe autenticado falhou silenciosamente; erro permanece isolado no diagnóstico do schema
+      }
+    }
+
     return result;
   } catch (err) {
     const elapsed = Math.max(
@@ -235,6 +255,49 @@ export async function testSupabaseConnection(): Promise<SupabaseConnectionTestRe
           : 'Falha de rede ao consultar /auth/v1/settings.',
     };
     authDiagnosticsState.lastConnectionTest = result;
+    notifyAuthDiagnostics();
+    return result;
+  }
+}
+
+/**
+ * Verifica através da API autenticada do Supabase se a coluna `public.books.book_format`
+ * está efetivamente disponível no schema cache do PostgREST antes de reativar itens permanentes da Outbox.
+ * Consulta somente leitura, protegida por RLS (`eq('user_id', userId).limit(1)`).
+ */
+export async function verifyBooksSchemaBookFormatAvailable(
+  userId: string,
+): Promise<BooksSchemaProbeResult> {
+  const checkedAt = new Date().toISOString();
+  if (!supabase) {
+    const result: BooksSchemaProbeResult = {
+      available: false,
+      checkedAt,
+      table: 'public.books',
+      column: 'book_format',
+      code: null,
+      httpStatus: null,
+      reason: 'unknown',
+      message: supabaseConfigError || 'Cliente Supabase indisponível nesta compilação.',
+    };
+    authDiagnosticsState.lastBooksSchemaProbe = result;
+    notifyAuthDiagnostics();
+    return result;
+  }
+
+  try {
+    const { error } = await supabase
+      .from('books')
+      .select('id,book_format')
+      .eq('user_id', userId)
+      .limit(1);
+    const result = evaluateBooksSchemaProbeResult(error, checkedAt);
+    authDiagnosticsState.lastBooksSchemaProbe = result;
+    notifyAuthDiagnostics();
+    return result;
+  } catch (thrown) {
+    const result = evaluateBooksSchemaProbeResult(thrown, checkedAt);
+    authDiagnosticsState.lastBooksSchemaProbe = result;
     notifyAuthDiagnostics();
     return result;
   }
@@ -282,6 +345,8 @@ export interface SyncExecutionResult {
   completedFullSync: boolean;
   pushed: number;
   pulled: number;
+  recoveredCount: number;
+  reclassifiedCount: number;
   pendingRemaining: number;
   pendingEligible: number;
   awaitingRetry: number;
@@ -292,6 +357,7 @@ export interface SyncExecutionResult {
   errors: SyncItemError[];
   earliestNextRetryAt: string | null;
   profilePatch?: SyncProfilePatch | null;
+  schemaProbe?: BooksSchemaProbeResult | null;
   outboxAudit: OutboxAuditSummary;
   completedAt: string;
 }
@@ -1796,6 +1862,7 @@ export async function syncProgress(
   authUser?: AuthenticatedGoogleUser | null,
   options?: {
     resetBackoff?: boolean;
+    isManual?: boolean;
     fullPull?: boolean;
     isCancelled?: () => boolean;
     onProgress?: (event: SyncBatchProgressEvent) => void;
@@ -1820,10 +1887,12 @@ export async function syncProgress(
     throw new Error(sessionCheck.reason || 'Sessão Google inválida ou expirada.');
   }
 
-  if (options?.resetBackoff) {
-    await resetOutboxRetryBackoff(userId);
-  }
+  // Reclassifica em memória/IndexedDB erros históricos (ex.: "Could not find the column in the schema cache" sem PGRST204)
+  // preservando integralmente id, scope, payload, version e updatedAt.
+  const reclassifiedCount = await reclassifyLegacyOutboxErrors(userId);
 
+  let recoveredCount = 0;
+  let schemaProbe: BooksSchemaProbeResult | null = null;
   let pushed = 0;
   let pulled = 0;
   let conflictsResolved = 0;
@@ -1831,6 +1900,86 @@ export async function syncProgress(
   const errors: SyncItemError[] = [];
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+
+  // Inspeciona Outbox antes da reativação para validar `public.books.book_format` quando há erros permanentes/schema ou retry explícito
+  const preOutboxItems = (await db.syncOutbox.where('scope').equals(userId).toArray()).filter(
+    (item) => !item.syncedAt,
+  );
+  const unsyncedBookItems = preOutboxItems.filter((item) => item.entityType === 'book');
+  const hasBookPermanentOrSchemaErrors = unsyncedBookItems.some((item) => {
+    if (item.lastErrorPermanent) return true;
+    if (!item.lastError) return false;
+    const resolved = resolveHistoricalOutboxErrorMetadata(item);
+    return resolved.isPermanent || resolved.category === 'missing_column';
+  });
+
+  const shouldValidateBooksSchema =
+    unsyncedBookItems.length > 0 &&
+    (Boolean(options?.resetBackoff) || (Boolean(options?.isManual) && hasBookPermanentOrSchemaErrors));
+
+  if (shouldValidateBooksSchema && !isCancelled()) {
+    onProgress?.({
+      phase: 'push',
+      entityType: 'book',
+      processed: 0,
+      total: unsyncedBookItems.length,
+      pushed: 0,
+      failed: 0,
+      batchIndex: 0,
+      totalBatches: Math.ceil(unsyncedBookItems.length / SYNC_BATCH_SIZE),
+      message: 'Validando disponibilidade da coluna public.books.book_format no Supabase…',
+    });
+
+    schemaProbe = await verifyBooksSchemaBookFormatAvailable(userId);
+
+    if (schemaProbe.available) {
+      // Schema confirmado pela API autenticada → reativa explicitamente os registros existentes da Outbox
+      // sem recriar, duplicar ou alterar id, scope, payload, version ou updatedAt.
+      const recovery = await reactivateOutboxForRecovery(userId, { includePermanent: true });
+      recoveredCount = recovery.recoveredCount;
+    } else {
+      // Schema ainda indisponível (ou falha de sessão/rede): mantém livros protegidos na Outbox sem loop.
+      errors.push({
+        phase: 'push',
+        table: 'books',
+        entityType: 'book',
+        entityId: 'schema:books.book_format',
+        category: schemaProbe.reason === 'ok' ? 'unknown' : schemaProbe.reason,
+        code: schemaProbe.code ?? undefined,
+        httpStatus: schemaProbe.httpStatus,
+        isPermanent: schemaProbe.reason === 'missing_column' || schemaProbe.reason === 'rls_permission',
+        message: schemaProbe.message,
+      });
+
+      // Se o usuário pediu retry manual, ainda permite reativar itens NÃO-livro que não dependam do schema de books
+      if (options?.resetBackoff && schemaProbe.reason === 'missing_column') {
+        const nonBookTypes: SyncEntityType[] = [
+          'preferences',
+          'academic_plan',
+          'subject',
+          'custom_lesson',
+          'custom_assignment',
+          'lesson_progress',
+          'devotional_progress',
+          'assignment_progress',
+          'book_progress',
+          'study_session',
+          'flashcard',
+          'note',
+          'devotional_journal',
+          'favorite',
+        ];
+        const nonBookRecovery = await reactivateOutboxForRecovery(userId, {
+          onlyEntityTypes: nonBookTypes,
+          includePermanent: true,
+        });
+        recoveredCount = nonBookRecovery.recoveredCount;
+      }
+    }
+  } else if (options?.resetBackoff) {
+    const recovery = await reactivateOutboxForRecovery(userId, { includePermanent: true });
+    recoveredCount = recovery.recoveredCount;
+  }
 
   // 0. Sync `public.user_profiles` (8ª tabela)
   let profilePatch: SyncProfilePatch | null = null;
@@ -1905,8 +2054,12 @@ export async function syncProgress(
   const outboxItems = (await db.syncOutbox.where('scope').equals(userId).toArray())
     .filter((item) => {
       if (item.syncedAt) return false;
-      // Erros permanentes não giram em loop automático; só são reexecutados quando o usuário solicita "Tentar novamente agora"
+      // Se o probe confirmou que `public.books.book_format` ainda está indisponível, evita lotes condenados em `books`
+      if (item.entityType === 'book' && schemaProbe && !schemaProbe.available) return false;
+      // Erros permanentes (incluindo históricos de schema cache) não giram em loop automático;
+      // só são reexecutados após validação de schema e reativação explícita.
       if (item.lastErrorPermanent) return false;
+      if (item.lastError && resolveHistoricalOutboxErrorMetadata(item).isPermanent) return false;
       if (item.nextRetryAt && Date.parse(item.nextRetryAt) > nowMs) return false;
       if (item.isPrivateContent) {
         if (item.entityType === 'note' && !privacy?.allowPrivateNotesSync) return false;
@@ -2199,8 +2352,19 @@ export async function syncProgress(
         entityType: 'book',
         entityLabel: 'sua biblioteca',
         upsertRows: async (rows) => {
-          const { error } = await supabase!.from('books').upsert(rows, { onConflict: 'user_id,id' });
-          return { error };
+          const { data, error } = await supabase!
+            .from('books')
+            .upsert(rows, { onConflict: 'user_id,id' })
+            .select('id,user_id,updated_at,version');
+          const confirmedIds = Array.isArray(data)
+            ? data
+                .filter(
+                  (r: { id?: unknown; user_id?: unknown }) =>
+                    typeof r?.id === 'string' && (!r.user_id || r.user_id === userId),
+                )
+                .map((r: { id: string }) => r.id)
+            : null;
+          return { error, confirmedIds };
         },
         onItemSucceeded: async (item) => {
           await commitOutboxItemSynced(item.id, item.version, item.updatedAt, nowIso);
@@ -2727,6 +2891,8 @@ export async function syncProgress(
       completedFullSync: false,
       pushed,
       pulled,
+      recoveredCount,
+      reclassifiedCount,
       pendingRemaining,
       pendingEligible,
       awaitingRetry,
@@ -2737,6 +2903,7 @@ export async function syncProgress(
       errors,
       earliestNextRetryAt: null,
       profilePatch,
+      schemaProbe,
       outboxAudit,
       completedAt: new Date().toISOString(),
     };
@@ -2756,6 +2923,8 @@ export async function syncProgress(
     completedFullSync: outcome.completedFullSync,
     pushed,
     pulled,
+    recoveredCount,
+    reclassifiedCount,
     pendingRemaining,
     pendingEligible,
     awaitingRetry,
@@ -2766,6 +2935,7 @@ export async function syncProgress(
     errors,
     earliestNextRetryAt: outboxAudit.earliestNextRetryAt,
     profilePatch,
+    schemaProbe,
     outboxAudit,
     completedAt: new Date().toISOString(),
   };

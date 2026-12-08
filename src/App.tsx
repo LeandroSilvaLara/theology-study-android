@@ -843,7 +843,7 @@ export default function App() {
   // Instancia único SyncCoordinator com mutex single-flight, backoff exato, epoch de conta e BroadcastChannel
   useEffect(() => {
     const coordinator = new SyncCoordinator<SyncCoordinatorRunOutcome>(
-      async ({ userId, resetBackoff, isCancelled }) => {
+      async ({ userId, reason, resetBackoff, isCancelled }) => {
         const { authUser: activeUser, isOnline: onlineNow, prefs: curPrefs, refreshAllData: reload, updatePrefs: patchPrefs } =
           latestSyncDepsRef.current;
 
@@ -874,6 +874,7 @@ export default function App() {
             activeUser,
             {
               resetBackoff,
+              isManual: reason === 'manual',
               isCancelled,
               onProgress: (event) => {
                 if (!isCancelled()) {
@@ -904,7 +905,11 @@ export default function App() {
             setSyncMessage(
               'Seus dados estão sincronizados. Você pode continuar seus estudos em outro dispositivo utilizando a mesma conta Google.',
             );
-            setToast('Seus dados estão sincronizados.');
+            setToast(
+              result.recoveredCount > 0
+                ? `${result.recoveredCount} registro(s) recuperado(s) e sincronizado(s) com sucesso.`
+                : 'Seus dados estão sincronizados.',
+            );
           } else if (result.status === 'partial') {
             if (result.profilePatch) {
               await patchPrefs({
@@ -914,8 +919,12 @@ export default function App() {
             }
             await reload();
             setSyncStatusOverride('partial');
+            const schemaAlert =
+              result.schemaProbe && !result.schemaProbe.available
+                ? ` Verificação de schema: ${result.schemaProbe.message}`
+                : '';
             setSyncMessage(
-              `Sincronização parcial: ${result.pushed} enviado(s), ${result.pulled} recebido(s), ${result.pendingRemaining} pendente(s) e ${result.failedCount} erro(s). Abra "Detalhes dos erros" para ver a causa exata.`,
+              `Sincronização parcial: ${result.pushed} enviado(s), ${result.pulled} recebido(s), ${result.pendingRemaining} pendente(s) e ${result.failedCount} erro(s).${schemaAlert} Abra "Detalhes dos erros" para ver a causa exata.`,
             );
           } else {
             await patchPrefs({

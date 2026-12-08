@@ -926,6 +926,27 @@ export function SyncSettingsPage({
                 </strong>
               </div>
             )}
+            {(lastSyncReport?.recoveredCount ?? 0) > 0 && (
+              <div className="th-between">
+                <span className="t-body-sm" style={{ color: 'var(--ds-success)' }}>Registros recuperados da Outbox</span>
+                <strong className="t-body-sm tabular-nums" style={{ color: 'var(--ds-success)' }}>
+                  {lastSyncReport?.recoveredCount}
+                </strong>
+              </div>
+            )}
+            {lastSyncReport?.schemaProbe && (
+              <div className="th-between">
+                <span className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>Coluna public.books.book_format</span>
+                <strong
+                  className="t-body-sm"
+                  style={{ color: lastSyncReport.schemaProbe.available ? 'var(--ds-success)' : 'var(--ds-error)' }}
+                >
+                  {lastSyncReport.schemaProbe.available
+                    ? 'Disponível (API autenticada)'
+                    : `Indisponível (${lastSyncReport.schemaProbe.code ?? 'erro'})`}
+                </strong>
+              </div>
+            )}
 
             {syncState === 'syncing' && syncProgressInfo && syncProgressInfo.total > 0 && (
               <div
@@ -986,6 +1007,8 @@ export function SyncSettingsPage({
                         booksPendingCount: outboxAudit?.booksPendingCount ?? 0,
                         booksSyncedCount: outboxAudit?.booksSyncedCount ?? 0,
                         booksErroredCount: outboxAudit?.booksErroredCount ?? 0,
+                        recoveredCount: lastSyncReport?.recoveredCount ?? 0,
+                        booksSchemaProbe: lastSyncReport?.schemaProbe ?? null,
                         byEntityType: (outboxAudit?.byEntityType ?? {}) as Record<string, number | undefined>,
                         errorGroups: outboxAudit?.errorGroups ?? [],
                       });

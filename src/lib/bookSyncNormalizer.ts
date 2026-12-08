@@ -487,13 +487,15 @@ export function classifyDetailedSyncError(rawError: unknown): ClassifiedSyncErro
   const combined = `${code ?? ''} ${httpStatus ?? ''} ${rawMessage} ${details} ${hint}`.toLowerCase();
 
   // 1. Missing column / stale PostgREST schema cache (PGRST204, 42703)
-  if (
+  const isSchemaCacheMissingColumn =
     code === 'PGRST204' ||
     code === '42703' ||
     combined.includes('schema cache') ||
+    /could\s+not\s+find\s+the\s+(?:['"][^'"]+['"]\s+)?column\b/i.test(combined) ||
     combined.includes('could not find the') ||
-    (combined.includes('column') && combined.includes('does not exist'))
-  ) {
+    (combined.includes('column') && combined.includes('does not exist'));
+
+  if (isSchemaCacheMissingColumn) {
     return {
       category: 'missing_column',
       code: code ?? 'PGRST204',
@@ -673,6 +675,121 @@ export function classifyDetailedSyncError(rawError: unknown): ClassifiedSyncErro
   };
 }
 
+export interface ResolvedOutboxErrorMetadata {
+  category: DetailedSyncErrorCategory;
+  code: string | null;
+  httpStatus: number | null;
+  isPermanent: boolean;
+  wasReclassifiedFromLegacy: boolean;
+}
+
+/**
+ * Classifica erros históricos já gravados no IndexedDB Outbox mesmo quando
+ * versões anteriores não armazenaram `lastErrorCode`, `lastErrorCategory` ou `lastErrorPermanent`.
+ * Em especial, mensagens como "Could not find the 'book_format' column of 'books' in the schema cache"
+ * ou "Could not find the column in the schema cache" são sempre promovidas para `missing_column` (PGRST204).
+ */
+export function resolveHistoricalOutboxErrorMetadata(input: {
+  lastError?: string | null;
+  lastErrorCode?: string | null;
+  lastErrorStatus?: number | null;
+  lastErrorCategory?: string | null;
+  lastErrorPermanent?: boolean | null;
+}): ResolvedOutboxErrorMetadata {
+  const storedCategory =
+    typeof input.lastErrorCategory === 'string' && input.lastErrorCategory.trim()
+      ? (input.lastErrorCategory.trim() as DetailedSyncErrorCategory)
+      : null;
+  const storedCode =
+    typeof input.lastErrorCode === 'string' && input.lastErrorCode.trim()
+      ? input.lastErrorCode.trim()
+      : null;
+  const storedStatus = typeof input.lastErrorStatus === 'number' ? input.lastErrorStatus : null;
+
+  const inferred = classifyDetailedSyncError({
+    code: storedCode ?? undefined,
+    status: storedStatus ?? undefined,
+    message: input.lastError ?? '',
+  });
+
+  // Sempre promove erros históricos de schema cache / coluna ausente mesmo se salvos como unknown ou sem código PGRST204
+  if (inferred.category === 'missing_column') {
+    const wasReclassified =
+      storedCategory !== 'missing_column' || storedCode !== (inferred.code ?? 'PGRST204') || !input.lastErrorPermanent;
+    return {
+      category: 'missing_column',
+      code: storedCode ?? inferred.code ?? 'PGRST204',
+      httpStatus: storedStatus ?? inferred.httpStatus ?? 400,
+      isPermanent: true,
+      wasReclassifiedFromLegacy: wasReclassified,
+    };
+  }
+
+  // Para outros erros legados sem categoria (ou classificados como unknown), aproveita a inferência detalhada
+  if (!storedCategory || storedCategory === 'unknown') {
+    const resolvedCategory = inferred.category;
+    return {
+      category: resolvedCategory,
+      code: storedCode ?? inferred.code ?? null,
+      httpStatus: storedStatus ?? inferred.httpStatus ?? null,
+      isPermanent: Boolean(input.lastErrorPermanent) || inferred.isPermanent,
+      wasReclassifiedFromLegacy: resolvedCategory !== 'unknown' || Boolean(!storedCode && inferred.code),
+    };
+  }
+
+  return {
+    category: storedCategory,
+    code: storedCode ?? inferred.code ?? null,
+    httpStatus: storedStatus ?? inferred.httpStatus ?? null,
+    isPermanent: Boolean(input.lastErrorPermanent),
+    wasReclassifiedFromLegacy: false,
+  };
+}
+
+export interface BooksSchemaProbeResult {
+  available: boolean;
+  checkedAt: string;
+  table: 'public.books';
+  column: 'book_format';
+  code: string | null;
+  httpStatus: number | null;
+  reason: DetailedSyncErrorCategory | 'ok';
+  message: string;
+}
+
+/**
+ * Avalia de forma pura o resultado de uma consulta autenticada a `public.books(id, book_format)`.
+ */
+export function evaluateBooksSchemaProbeResult(
+  error: unknown | null,
+  checkedAt = new Date().toISOString(),
+): BooksSchemaProbeResult {
+  if (!error) {
+    return {
+      available: true,
+      checkedAt,
+      table: 'public.books',
+      column: 'book_format',
+      code: null,
+      httpStatus: 200,
+      reason: 'ok',
+      message: 'Coluna public.books.book_format confirmada na API autenticada do Supabase.',
+    };
+  }
+
+  const classified = classifyDetailedSyncError(error);
+  return {
+    available: false,
+    checkedAt,
+    table: 'public.books',
+    column: 'book_format',
+    code: classified.code ?? null,
+    httpStatus: classified.httpStatus ?? null,
+    reason: classified.category,
+    message: classified.message,
+  };
+}
+
 export interface BatchUpsertEntry<TItem, TRow> {
   item: TItem;
   row: TRow;
@@ -685,10 +802,20 @@ export interface BatchUpsertResult<TItem> {
   batchCalls: number;
 }
 
+export interface BatchUpsertResponse {
+  error: unknown | null;
+  /**
+   * Lista de IDs efetivamente confirmados pela resposta real do Supabase (`.select('id,user_id,...')`).
+   * Quando fornecida, nenhum item é marcado como sincronizado se o seu ID não constar na confirmação do servidor.
+   */
+  confirmedIds?: string[] | null;
+}
+
 /**
- * Executa envio em lotes de tamanho controlado (`batchSize = 25`), com concorrência limitada
- * e fallback automático por bisseção binária quando ocorre erro de linha específica:
- * - Se um lote de 25 livros passa → 1 única requisição HTTP confirma todos os 25!
+ * Executa envio em lotes de tamanho controlado (`batchSize = 25`), com concorrência limitada,
+ * confirmação real dos IDs devolvidos pelo Supabase e fallback automático por bisseção binária
+ * quando ocorre erro de linha específica:
+ * - Se um lote de 25 livros passa e o servidor confirma os 25 IDs → 1 única requisição HTTP confirma todos os 25!
  * - Se ocorre erro global (rede, sessão, coluna ausente, RLS de tabela) → evita 25 tentativas inúteis.
  * - Se ocorre erro específico de linha (constraint, PK duplicada, FK, serialização) → divide o lote
  *   recursivamente até isolar exatamente o(s) livro(s) inválido(s), garantindo que 1 registro inválido
@@ -699,7 +826,8 @@ export async function executeResilientBatchUpsert<TItem, TRow>(params: {
   batchSize?: number;
   entityType: string;
   entityLabel: string;
-  upsertRows: (rows: TRow[]) => Promise<{ error: unknown | null }>;
+  getEntryId?: (entry: BatchUpsertEntry<TItem, TRow>) => string;
+  upsertRows: (rows: TRow[]) => Promise<BatchUpsertResponse>;
   onItemSucceeded?: (item: TItem) => Promise<void> | void;
   onItemFailed?: (item: TItem, error: ClassifiedSyncError) => Promise<void> | void;
   onProgress?: (event: SyncBatchProgressEvent) => void;
@@ -740,16 +868,40 @@ export async function executeResilientBatchUpsert<TItem, TRow>(params: {
     if (slice.length === 0 || aborted || params.isCancelled?.()) return;
 
     let upsertError: unknown | null = null;
+    let confirmedIds: string[] | null | undefined;
     try {
       batchCalls++;
       const res = await params.upsertRows(slice.map((entry) => entry.row));
       upsertError = res?.error ?? null;
+      confirmedIds = res?.confirmedIds;
     } catch (thrown) {
       upsertError = thrown;
     }
 
     if (!upsertError) {
+      const confirmedSet = Array.isArray(confirmedIds) ? new Set(confirmedIds) : null;
       for (const entry of slice) {
+        if (confirmedSet !== null) {
+          const expectedId =
+            params.getEntryId?.(entry) ??
+            ((entry.row as Record<string, unknown> | null)?.id as string | undefined) ??
+            ((entry.item as Record<string, unknown> | null)?.entityId as string | undefined);
+          if (!expectedId || !confirmedSet.has(expectedId)) {
+            const unconfirmedErr: ClassifiedSyncError = {
+              category: 'unknown',
+              code: 'UNCONFIRMED_WRITE',
+              httpStatus: null,
+              rawMessage: `O Supabase não retornou confirmação de persistência para o registro ${expectedId ?? 'desconhecido'}.`,
+              message: `Gravação não confirmada na resposta do Supabase para ${expectedId ?? 'registro'}. Item mantido na Outbox para segurança.`,
+              isPermanent: false,
+              isGlobalBatchError: false,
+              shouldAbortRemaining: false,
+            };
+            failed.push({ item: entry.item, error: unconfirmedErr });
+            await params.onItemFailed?.(entry.item, unconfirmedErr);
+            continue;
+          }
+        }
         succeeded.push(entry.item);
         await params.onItemSucceeded?.(entry.item);
       }
@@ -831,6 +983,8 @@ export function buildSanitizedSyncDiagnosticReport(params: {
   booksPendingCount: number;
   booksSyncedCount: number;
   booksErroredCount: number;
+  recoveredCount?: number;
+  booksSchemaProbe?: BooksSchemaProbeResult | null;
   byEntityType: Record<string, number | undefined>;
   errorGroups: SanitizedErrorGroupInput[];
 }): string {
@@ -846,11 +1000,24 @@ export function buildSanitizedSyncDiagnosticReport(params: {
     authenticated: params.isAuthenticated,
     syncState: params.syncState,
     lastFullSyncAt: params.lastSyncedAt ?? null,
+    booksSchemaProbe: params.booksSchemaProbe
+      ? {
+          table: params.booksSchemaProbe.table,
+          column: params.booksSchemaProbe.column,
+          available: params.booksSchemaProbe.available,
+          code: params.booksSchemaProbe.code,
+          httpStatus: params.booksSchemaProbe.httpStatus,
+          reason: params.booksSchemaProbe.reason,
+          checkedAt: params.booksSchemaProbe.checkedAt,
+          message: sanitizeDiagnosticText(params.booksSchemaProbe.message),
+        }
+      : null,
     summary: {
       pendingEligible: params.pendingEligible,
       awaitingRetry: params.awaitingRetry,
       erroredCount: params.erroredCount,
       permanentErrorCount: params.permanentErrorCount,
+      recoveredCount: params.recoveredCount ?? 0,
       booksPendingCount: params.booksPendingCount,
       booksSyncedCount: params.booksSyncedCount,
       booksErroredCount: params.booksErroredCount,

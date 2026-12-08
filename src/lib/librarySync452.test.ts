@@ -7,15 +7,23 @@ import {
   buildNormalizedSeedBookRecord,
   buildSanitizedSyncDiagnosticReport,
   classifyDetailedSyncError,
+  evaluateBooksSchemaProbeResult,
   executeResilientBatchUpsert,
   normalizeBookRecordForSync,
+  resolveHistoricalOutboxErrorMetadata,
   sanitizeIsoTimestampOrNull,
   validateBookUpsertRowForPostgres,
   type LibraryImportSeedItem,
   type PostgresBookUpsertRow,
   type SyncBatchProgressEvent,
 } from './bookSyncNormalizer';
-import { classifyOutboxItems, type BookRecord, type SyncOutboxItem } from './db';
+import {
+  buildReactivatedOutboxItems,
+  buildReclassifiedLegacyOutboxItems,
+  classifyOutboxItems,
+  type BookRecord,
+  type SyncOutboxItem,
+} from './db';
 import { buildBookUpsertRow } from './supabase';
 
 const REAL_SEED_BOOKS = JSON.parse(
@@ -395,3 +403,229 @@ test('Hotfix 4.5.2: SQL migration v6 exists, is transactional, idempotent, enfor
   assert.ok(sqlV6.includes('auth.uid() = user_id'));
   assert.ok(sqlV6.includes("notify pgrst, 'reload schema'"));
 });
+
+test('Hotfix 4.5.2 Outbox Recovery: reclassifies 197 legacy unknown + 150 missing_column errors to missing_column (PGRST204) and reactivates all 347 records preserving id, scope, payload, version, and updatedAt', () => {
+  // Exact reproduction of William's diagnostic state:
+  // 197 historical errors without PGRST204 code (classified as unknown) + 150 missing_column permanent errors
+  const legacyMsgGeneric = 'Could not find the column in the schema cache';
+  const legacyMsgExact = "Could not find the 'book_format' column of 'books' in the schema cache";
+
+  const genericResolved = resolveHistoricalOutboxErrorMetadata({
+    lastError: legacyMsgGeneric,
+    lastErrorCategory: 'unknown',
+    lastErrorCode: null,
+    lastErrorPermanent: false,
+  });
+  assert.equal(genericResolved.category, 'missing_column');
+  assert.equal(genericResolved.code, 'PGRST204');
+  assert.equal(genericResolved.isPermanent, true);
+  assert.equal(genericResolved.wasReclassifiedFromLegacy, true);
+
+  const originalOutbox: SyncOutboxItem[] = REAL_SEED_BOOKS.map((item, idx) => {
+    const isLegacyUnknown = idx < 197;
+    const updatedAt = `2026-12-08T10:${String(Math.floor(idx / 60)).padStart(2, '0')}:${String(idx % 60).padStart(2, '0')}.000Z`;
+    const bookRecord = buildNormalizedSeedBookRecord(item, idx, WILLIAM_USER_ID, updatedAt);
+    return {
+      id: `${WILLIAM_USER_ID}:book:${bookRecord.id}`,
+      scope: WILLIAM_USER_ID,
+      entityType: 'book',
+      entityId: bookRecord.id,
+      academicPlanId: null,
+      payload: { operation: 'upsert', source: 'library_import_seed', seedIndex: idx + 1 },
+      version: (idx % 3) + 1,
+      deletedAt: null,
+      isPrivateContent: false,
+      retryCount: isLegacyUnknown ? 2 : 1,
+      nextRetryAt: isLegacyUnknown ? '2026-12-08T14:30:00.000Z' : null,
+      lastError: isLegacyUnknown
+        ? idx % 2 === 0
+          ? legacyMsgExact
+          : legacyMsgGeneric
+        : `Coluna ausente ou schema desatualizado no Supabase (PGRST204): ${legacyMsgExact}`,
+      lastErrorCode: isLegacyUnknown ? null : 'PGRST204',
+      lastErrorStatus: isLegacyUnknown ? null : 400,
+      lastErrorCategory: isLegacyUnknown ? 'unknown' : 'missing_column',
+      lastErrorTable: isLegacyUnknown ? null : 'books',
+      lastErrorPermanent: !isLegacyUnknown,
+      updatedAt,
+      syncedAt: null,
+    };
+  });
+
+  // 1. Audit immediately collapses all 347 (197 legacy + 150 permanent) into ONE missing_column / PGRST204 group (0 unknown)
+  const auditBeforeFix = classifyOutboxItems(
+    originalOutbox,
+    { allowPrivateNotesSync: false, allowJournalSync: false },
+    Date.parse('2026-12-08T14:00:00.000Z'),
+    347,
+  );
+  assert.equal(auditBeforeFix.booksPendingCount, 347);
+  assert.equal(auditBeforeFix.booksSyncedCount, 0);
+  assert.equal(auditBeforeFix.booksErroredCount, 347);
+  assert.equal(auditBeforeFix.permanentErrorCount, 347);
+  assert.equal(auditBeforeFix.eligibleNowCount, 0);
+  assert.equal(auditBeforeFix.errorGroups.length, 1);
+  assert.equal(auditBeforeFix.errorGroups[0].category, 'missing_column');
+  assert.equal(auditBeforeFix.errorGroups[0].code, 'PGRST204');
+  assert.equal(auditBeforeFix.errorGroups[0].count, 347);
+
+  // 2. Reclassification upgrades strictly the 197 legacy items in-place without mutating core identity/metadata
+  const reclassified = buildReclassifiedLegacyOutboxItems(originalOutbox);
+  assert.equal(reclassified.length, 197);
+  for (const upgraded of reclassified) {
+    const before = originalOutbox.find((x) => x.id === upgraded.id)!;
+    assert.equal(upgraded.id, before.id);
+    assert.equal(upgraded.scope, before.scope);
+    assert.deepEqual(upgraded.payload, before.payload);
+    assert.equal(upgraded.version, before.version);
+    assert.equal(upgraded.updatedAt, before.updatedAt);
+    assert.equal(upgraded.lastErrorCategory, 'missing_column');
+    assert.equal(upgraded.lastErrorCode, 'PGRST204');
+    assert.equal(upgraded.lastErrorPermanent, true);
+  }
+
+  // 3. Schema probe before fix reports unavailable (PGRST204), after fix reports available (HTTP 200)
+  const probeBeforeFix = evaluateBooksSchemaProbeResult({
+    code: 'PGRST204',
+    status: 400,
+    message: legacyMsgExact,
+  });
+  assert.equal(probeBeforeFix.available, false);
+  assert.equal(probeBeforeFix.reason, 'missing_column');
+  assert.equal(probeBeforeFix.code, 'PGRST204');
+
+  const probeAfterFix = evaluateBooksSchemaProbeResult(null);
+  assert.equal(probeAfterFix.available, true);
+  assert.equal(probeAfterFix.reason, 'ok');
+  assert.equal(probeAfterFix.httpStatus, 200);
+
+  // 4. Explicit reactivation after schema fix recovers all 347 records in-place WITHOUT recreating or duplicating
+  const plan = buildReactivatedOutboxItems(originalOutbox, { includePermanent: true });
+  assert.equal(plan.recoveredCount, 347);
+  assert.equal(plan.recoveredBookCount, 347);
+  assert.equal(plan.toUpdate.length, 347);
+  assert.equal(new Set(plan.toUpdate.map((i) => i.id)).size, 347, 'Zero duplicate Outbox IDs');
+
+  for (let i = 0; i < 347; i++) {
+    const before = originalOutbox[i];
+    const after = plan.toUpdate[i];
+    assert.equal(after.id, before.id);
+    assert.equal(after.scope, before.scope);
+    assert.equal(after.entityType, before.entityType);
+    assert.equal(after.entityId, before.entityId);
+    assert.deepEqual(after.payload, before.payload);
+    assert.equal(after.version, before.version);
+    assert.equal(after.updatedAt, before.updatedAt);
+    assert.equal(after.syncedAt, null);
+    assert.equal(after.lastErrorPermanent, false);
+    assert.equal(after.lastError, null);
+    assert.equal(after.nextRetryAt, null);
+  }
+});
+
+test('Hotfix 4.5.2 Outbox Recovery: requires real Supabase row confirmation (confirmedIds), reprocesses 347 books in 14 batches, stays idempotent, and recovers on 2nd device', async () => {
+  const nowIso = '2026-12-08T14:15:00.000Z';
+  const books = REAL_SEED_BOOKS.map((item, idx) =>
+    buildNormalizedSeedBookRecord(item, idx, WILLIAM_USER_ID, nowIso),
+  );
+  const outboxMap = new Map<string, SyncOutboxItem>();
+  for (const book of books) {
+    const item: SyncOutboxItem = {
+      id: `${WILLIAM_USER_ID}:book:${book.id}`,
+      scope: WILLIAM_USER_ID,
+      entityType: 'book',
+      entityId: book.id,
+      payload: { operation: 'upsert', source: 'library_import_seed' },
+      version: book.version,
+      deletedAt: null,
+      isPrivateContent: false,
+      retryCount: 1,
+      nextRetryAt: null,
+      lastError: null,
+      lastErrorCode: null,
+      lastErrorStatus: null,
+      lastErrorCategory: null,
+      lastErrorTable: null,
+      lastErrorPermanent: false,
+      updatedAt: book.updatedAt,
+      syncedAt: null,
+    };
+    outboxMap.set(item.id, item);
+  }
+
+  // A. Verify unconfirmed server response NEVER marks a missing ID as synced
+  const sampleEntries = books.slice(0, 5).map((book) => ({
+    item: outboxMap.get(`${WILLIAM_USER_ID}:book:${book.id}`)!,
+    row: buildBookUpsertRow(book, WILLIAM_USER_ID, book.version, null),
+  }));
+  const partialConfirmRes = await executeResilientBatchUpsert({
+    entries: sampleEntries,
+    batchSize: 5,
+    entityType: 'book',
+    entityLabel: 'sua biblioteca',
+    upsertRows: async (rows) => ({
+      error: null,
+      // Server omits the 3rd row ID from response
+      confirmedIds: rows.filter((_, idx) => idx !== 2).map((r) => r.id),
+    }),
+  });
+  assert.equal(partialConfirmRes.succeeded.length, 4);
+  assert.equal(partialConfirmRes.failed.length, 1);
+  assert.equal(partialConfirmRes.failed[0].item.entityId, sampleEntries[2].item.entityId);
+  assert.equal(partialConfirmRes.failed[0].error.code, 'UNCONFIRMED_WRITE');
+
+  // B. Full 347-book controlled batch recovery with real server-confirmed persistence in remote Postgres map
+  const remoteBooks = new Map<string, PostgresBookUpsertRow>();
+  const allEntries = books.map((book) => ({
+    item: outboxMap.get(`${WILLIAM_USER_ID}:book:${book.id}`)!,
+    row: buildBookUpsertRow(book, WILLIAM_USER_ID, book.version, null),
+  }));
+
+  const fullRun = await executeResilientBatchUpsert({
+    entries: allEntries,
+    batchSize: SYNC_BATCH_SIZE,
+    entityType: 'book',
+    entityLabel: 'sua biblioteca',
+    upsertRows: async (rows) => {
+      const confirmedIds: string[] = [];
+      for (const row of rows) {
+        assert.equal(validateBookUpsertRowForPostgres(row as unknown as Record<string, unknown>).length, 0);
+        remoteBooks.set(`${row.user_id}::${row.id}`, row);
+        confirmedIds.push(row.id);
+      }
+      return { error: null, confirmedIds };
+    },
+    onItemSucceeded: (item) => {
+      const current = outboxMap.get(item.id)!;
+      outboxMap.set(item.id, { ...current, syncedAt: '2026-12-08T14:16:00.000Z', lastError: null });
+    },
+  });
+
+  assert.equal(fullRun.batchCalls, Math.ceil(347 / SYNC_BATCH_SIZE), '347 books processed in exactly 14 batches of 25');
+  assert.equal(fullRun.succeeded.length, 347);
+  assert.equal(fullRun.failed.length, 0);
+  assert.equal(remoteBooks.size, 347);
+
+  // C. Sync Center indicators reflect 347 synced, 0 pending, 0 errors
+  const auditAfterSync = classifyOutboxItems(
+    Array.from(outboxMap.values()),
+    { allowPrivateNotesSync: false, allowJournalSync: false },
+    Date.parse('2026-12-08T14:16:05.000Z'),
+    347,
+  );
+  assert.equal(auditAfterSync.booksSyncedCount, 347);
+  assert.equal(auditAfterSync.booksPendingCount, 0);
+  assert.equal(auditAfterSync.booksErroredCount, 0);
+  assert.equal(auditAfterSync.totalUnsynced, 0);
+
+  // D. Idempotency check: re-running recovery plan on synced Outbox produces 0 reactivations & 0 duplicates
+  const replayPlan = buildReactivatedOutboxItems(Array.from(outboxMap.values()), { includePermanent: true });
+  assert.equal(replayPlan.recoveredCount, 0);
+  assert.equal(remoteBooks.size, 347);
+
+  // E. Second device signed in with William's Google account retrieves all 347 persisted books cleanly
+  const device2Pulled = Array.from(remoteBooks.values()).filter((row) => row.user_id === WILLIAM_USER_ID);
+  assert.equal(device2Pulled.length, 347);
+  assert.ok(device2Pulled.every((row) => row.book_format === 'Kindle' || row.book_format === 'Físico' || row.book_format === 'Digital'));
+});
+

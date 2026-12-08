@@ -898,6 +898,8 @@ export function TheologySyncDialog({
       booksPendingCount: outboxAudit?.booksPendingCount ?? 0,
       booksSyncedCount: outboxAudit?.booksSyncedCount ?? 0,
       booksErroredCount: outboxAudit?.booksErroredCount ?? 0,
+      recoveredCount: lastSyncReport?.recoveredCount ?? 0,
+      booksSchemaProbe: lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe ?? null,
       byEntityType: (outboxAudit?.byEntityType ?? {}) as Record<string, number | undefined>,
       errorGroups: groupedErrors,
     });
@@ -1072,7 +1074,7 @@ export function TheologySyncDialog({
                   onClick={onRetryNow}
                   data-testid="sync-retry-btn"
                 >
-                  Tentar novamente
+                  Tentar novamente agora
                 </TheologyOutlinedButton>
               )}
             </div>
@@ -1226,6 +1228,25 @@ export function TheologySyncDialog({
                   <TheologyBadge tone={(outboxAudit?.booksErroredCount ?? 0) > 0 ? 'error' : 'neutral'}>
                     Livros com erro: {outboxAudit?.booksErroredCount ?? 0}
                   </TheologyBadge>
+                  {(lastSyncReport?.recoveredCount ?? 0) > 0 && (
+                    <TheologyBadge tone="success">
+                      Recuperados da Outbox: {lastSyncReport?.recoveredCount}
+                    </TheologyBadge>
+                  )}
+                  {(lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe) && (
+                    <TheologyBadge
+                      tone={
+                        (lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe)?.available
+                          ? 'success'
+                          : 'error'
+                      }
+                    >
+                      public.books.book_format:{' '}
+                      {(lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe)?.available
+                        ? 'Disponível'
+                        : ((lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe)?.code ?? 'Indisponível')}
+                    </TheologyBadge>
+                  )}
                 </div>
                 <TheologyOutlinedButton
                   size="sm"
@@ -1532,6 +1553,18 @@ export function TheologySyncDialog({
                 <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
                   Sessão autenticada:{' '}
                   <strong data-testid="diag-session-active">{user ? 'Sim' : 'Não'}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Schema public.books.book_format:{' '}
+                  <strong data-testid="diag-books-schema">
+                    {(lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe)
+                      ? (lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe)?.available
+                        ? 'Disponível (HTTP 200)'
+                        : `Indisponível (${(lastSyncReport?.schemaProbe ?? authDiagnostics.lastBooksSchemaProbe)?.code ?? 'erro'})`
+                      : user
+                        ? 'Clique em "Testar conexão" ou "Tentar novamente agora"'
+                        : 'Requer sessão Google autenticada'}
+                  </strong>
                 </div>
                 <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
                   Última ação do botão Google:{' '}
