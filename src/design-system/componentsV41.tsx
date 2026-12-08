@@ -2,7 +2,7 @@
  * Design System 4.1 — Componentes para Autenticação Google Real, Sincronização Interativa,
  * Planos Multi-Anuais, Disciplinas Customizáveis, Biblioteca Dinâmica e Planejamento de Leituras (RF01–RF07).
  */
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -56,8 +56,20 @@ import type {
   UserWebPreferences,
 } from '../lib/db';
 import {
+  APP_VERSION,
+  BUILD_ID,
   buildExternalGoogleAuthUrl,
+  cloudConfigResolution,
+  cloudConfigSource,
+  detectRuntimeEnvironmentLabel,
+  getAuthRuntimeDiagnostics,
+  getSanitizedCurrentAppUrl,
   isEmbeddedInIframe,
+  recordGoogleAuthAction,
+  subscribeAuthDiagnostics,
+  supabase,
+  testSupabaseConnection,
+  type AuthRuntimeDiagnostics,
   type AuthenticatedGoogleUser,
   type CloudSyncVisualState,
   type GuestMigrationSummary,
@@ -148,7 +160,7 @@ export function TheologyGoogleSignInButton({
           />
         </svg>
       )}
-      <span>{loading ? 'Conectando ao Google…' : label}</span>
+      <span>{loading ? 'Conectando à sua conta Google...' : label}</span>
     </button>
   );
 }
@@ -189,7 +201,7 @@ function TheologyExternalBrowserAuthNotice({
   switchAccount?: boolean;
   fullWidth?: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const externalUrl = useMemo(
     () => buildExternalGoogleAuthUrl({ switchAccount }),
     [switchAccount],
@@ -198,10 +210,13 @@ function TheologyExternalBrowserAuthNotice({
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(externalUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2400);
+      setCopyStatus('copied');
+      recordGoogleAuthAction('Link de login externo copiado para a área de transferência', null);
+      window.setTimeout(() => setCopyStatus('idle'), 2600);
     } catch {
-      setCopied(false);
+      setCopyStatus('failed');
+      recordGoogleAuthAction('Cópia bloqueada pelo sandbox — use o botão Abrir em nova aba', null);
+      window.setTimeout(() => setCopyStatus('idle'), 3500);
     }
   };
 
@@ -226,6 +241,14 @@ function TheologyExternalBrowserAuthNotice({
           target="_blank"
           rel="noopener noreferrer"
           data-testid="external-google-signin-link"
+          onClick={() =>
+            recordGoogleAuthAction(
+              switchAccount
+                ? 'Abertura em nova aba iniciada para trocar conta Google (iframe)'
+                : 'Abertura em nova aba iniciada para entrar com Google (iframe)',
+              null,
+            )
+          }
           className="th-btn th-btn-outlined"
           style={{
             width: fullWidth ? '100%' : undefined,
@@ -243,10 +266,15 @@ function TheologyExternalBrowserAuthNotice({
         </a>
         <TheologyOutlinedButton
           size="sm"
-          icon={copied ? <Check size={14} /> : <Copy size={14} />}
+          data-testid="copy-external-google-signin-btn"
+          icon={copyStatus === 'copied' ? <Check size={14} /> : <Copy size={14} />}
           onClick={() => void handleCopy()}
         >
-          {copied ? 'Link copiado' : 'Copiar link de login'}
+          {copyStatus === 'copied'
+            ? 'Link copiado'
+            : copyStatus === 'failed'
+              ? 'Use o botão acima'
+              : 'Copiar link de login'}
         </TheologyOutlinedButton>
       </div>
     </div>
@@ -341,9 +369,25 @@ export function TheologyAccountCard({
           </div>
         )}
 
+        {authLoading && (
+          <div
+            role="status"
+            style={{
+              padding: '10px 12px',
+              borderRadius: 10,
+              background: 'var(--ds-academic-subtle)',
+              color: 'var(--ds-text-primary)',
+              fontSize: '0.84rem',
+            }}
+          >
+            Conectando à sua conta Google...
+          </div>
+        )}
+
         {authError && (
           <div
             role="alert"
+            data-testid="account-card-auth-error"
             style={{
               padding: '10px 12px',
               borderRadius: 10,
@@ -667,6 +711,7 @@ export function TheologySyncDialog({
   isOnline,
   pendingCount,
   lastSyncedAt,
+  authError,
   syncError,
   syncMessage,
   lastSyncReport,
@@ -692,6 +737,7 @@ export function TheologySyncDialog({
   isOnline: boolean;
   pendingCount: number;
   lastSyncedAt: string | null | undefined;
+  authError?: string;
   syncError: string;
   syncMessage?: string;
   lastSyncReport?: SyncExecutionResult | null;
@@ -710,6 +756,28 @@ export function TheologySyncDialog({
   onUpdatePrefs: (patch: Partial<UserWebPreferences>) => void;
 }) {
   const [showDetails, setShowDetails] = useState(false);
+  const [showTechDiagnostics, setShowTechDiagnostics] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [authDiagnostics, setAuthDiagnostics] = useState<AuthRuntimeDiagnostics>(() =>
+    getAuthRuntimeDiagnostics(),
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    setAuthDiagnostics(getAuthRuntimeDiagnostics());
+    return subscribeAuthDiagnostics(() => {
+      setAuthDiagnostics(getAuthRuntimeDiagnostics());
+    });
+  }, [open]);
+
+  const handleTestSupabaseConnection = async () => {
+    setTestingConnection(true);
+    try {
+      await testSupabaseConnection();
+    } finally {
+      setTestingConnection(false);
+    }
+  };
 
   const statusLabels: Record<CloudSyncVisualState, string> = {
     unconfigured: 'Configuração indisponível',
@@ -823,6 +891,36 @@ export function TheologySyncDialog({
                   ? 'Conecte sua conta Google para sincronizar planos acadêmicos, disciplinas, biblioteca pessoal, aulas, progresso e metas entre dispositivos.'
                   : 'O servidor Supabase ainda não foi configurado neste ambiente. Seus dados continuam salvos com segurança no IndexedDB local.'}
               </p>
+              {authLoading && (
+                <div
+                  role="status"
+                  data-testid="sync-dialog-auth-loading"
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    background: 'var(--ds-academic-subtle)',
+                    color: 'var(--ds-text-primary)',
+                    fontSize: '0.84rem',
+                  }}
+                >
+                  Conectando à sua conta Google...
+                </div>
+              )}
+              {authError && (
+                <div
+                  role="alert"
+                  data-testid="sync-dialog-auth-error"
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    background: 'var(--ds-error-subtle)',
+                    color: 'var(--ds-error)',
+                    fontSize: '0.84rem',
+                  }}
+                >
+                  {authError}
+                </div>
+              )}
               {cloudConfigured && isEmbeddedInIframe() ? (
                 <TheologyExternalBrowserAuthNotice />
               ) : null}
@@ -1049,6 +1147,171 @@ export function TheologySyncDialog({
                         </div>
                       ))}
                   </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 3B. Diagnóstico técnico real (Auth & Supabase) — sem expor segredos ou tokens */}
+        <div
+          style={{
+            borderRadius: 12,
+            border: '1px solid var(--ds-border-subtle)',
+            background: 'var(--ds-surface)',
+            overflow: 'hidden',
+          }}
+        >
+          <button
+            type="button"
+            data-testid="sync-tech-diagnostics-toggle"
+            onClick={() => setShowTechDiagnostics(prev => !prev)}
+            className="th-between"
+            style={{
+              width: '100%',
+              padding: '10px 14px',
+              background: 'transparent',
+              border: 0,
+              cursor: 'pointer',
+              color: 'var(--ds-text-primary)',
+            }}
+          >
+            <span className="t-label-lg">Diagnóstico técnico (Auth &amp; Supabase)</span>
+            {showTechDiagnostics ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
+
+          {showTechDiagnostics && (
+            <div
+              data-testid="sync-tech-diagnostics-panel"
+              className="th-stack-sm"
+              style={{
+                padding: '12px 14px 14px',
+                borderTop: '1px solid var(--ds-border-subtle)',
+              }}
+            >
+              <div className="th-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <span className="t-body-sm" style={{ color: 'var(--ds-text-muted)' }}>
+                  Estado real da inicialização pública (sem exibição de segredos ou tokens)
+                </span>
+                <TheologyOutlinedButton
+                  size="sm"
+                  data-testid="test-supabase-connection-btn"
+                  disabled={testingConnection}
+                  icon={
+                    testingConnection ? (
+                      <Loader2 size={14} className="ds-spin" />
+                    ) : (
+                      <RefreshCw size={14} />
+                    )
+                  }
+                  onClick={() => void handleTestSupabaseConnection()}
+                >
+                  {testingConnection ? 'Testando conexão...' : 'Testar conexão com Supabase'}
+                </TheologyOutlinedButton>
+              </div>
+
+              <div className="ds-grid-2" style={{ gap: 8 }}>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Versão da aplicação: <strong data-testid="diag-app-version">{APP_VERSION}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Identificador do build: <strong data-testid="diag-build-id">{BUILD_ID}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)', wordBreak: 'break-all' }}>
+                  URL atual: <strong data-testid="diag-current-url">{getSanitizedCurrentAppUrl() || 'N/A'}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Ambiente: <strong data-testid="diag-env-label">{detectRuntimeEnvironmentLabel()}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Execução em iframe:{' '}
+                  <strong data-testid="diag-iframe">
+                    {isEmbeddedInIframe() ? 'Dentro de iframe' : 'Fora de iframe (top-level)'}
+                  </strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Supabase URL configurada:{' '}
+                  <strong data-testid="diag-has-url">{cloudConfigResolution.hasUrl ? 'Sim' : 'Não'}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Publishable Key configurada:{' '}
+                  <strong data-testid="diag-has-key">
+                    {cloudConfigResolution.hasPublishableKey ? 'Sim' : 'Não'}
+                  </strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Origem da configuração:{' '}
+                  <strong data-testid="diag-config-source">{cloudConfigSource}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  cloudConfigured:{' '}
+                  <strong data-testid="diag-cloud-configured">{String(cloudConfigured)}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  SupabaseClient inicializado:{' '}
+                  <strong data-testid="diag-client-init">{supabase ? 'Sim' : 'Não'}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Google Provider habilitado:{' '}
+                  <strong data-testid="diag-google-provider">
+                    {authDiagnostics.lastConnectionTest?.googleProviderEnabled === true
+                      ? 'Sim'
+                      : authDiagnostics.lastConnectionTest?.googleProviderEnabled === false
+                        ? 'Não'
+                        : 'Clique em "Testar conexão"'}
+                  </strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  HTTP /auth/v1/settings:{' '}
+                  <strong data-testid="diag-settings-http">
+                    {authDiagnostics.lastConnectionTest
+                      ? authDiagnostics.lastConnectionTest.httpStatus !== null
+                        ? `HTTP ${authDiagnostics.lastConnectionTest.httpStatus} (${authDiagnostics.lastConnectionTest.latencyMs}ms)`
+                        : `${authDiagnostics.lastConnectionTest.statusText} (${authDiagnostics.lastConnectionTest.latencyMs}ms)`
+                      : 'Não testado'}
+                  </strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Sessão autenticada:{' '}
+                  <strong data-testid="diag-session-active">{user ? 'Sim' : 'Não'}</strong>
+                </div>
+                <div className="t-body-sm" style={{ color: 'var(--ds-text-secondary)' }}>
+                  Última ação do botão Google:{' '}
+                  <strong data-testid="diag-last-action">{authDiagnostics.lastGoogleButtonAction}</strong>
+                </div>
+              </div>
+
+              <div
+                className="t-body-sm"
+                data-testid="diag-last-oauth-error"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background:
+                    authDiagnostics.lastOAuthError || authError
+                      ? 'var(--ds-error-subtle)'
+                      : 'var(--ds-canvas)',
+                  color:
+                    authDiagnostics.lastOAuthError || authError
+                      ? 'var(--ds-error)'
+                      : 'var(--ds-text-secondary)',
+                }}
+              >
+                <strong>Último erro OAuth:</strong> {authDiagnostics.lastOAuthError || authError || 'Nenhum'}
+              </div>
+
+              {authDiagnostics.lastConnectionTest?.errorMessage && (
+                <div
+                  role="alert"
+                  className="t-body-sm"
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--ds-error-subtle)',
+                    color: 'var(--ds-error)',
+                  }}
+                >
+                  {authDiagnostics.lastConnectionTest.errorMessage}
                 </div>
               )}
             </div>

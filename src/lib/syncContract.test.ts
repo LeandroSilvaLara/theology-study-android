@@ -134,7 +134,10 @@ test('Web and Android sync contracts target identical composite PK on_conflict=u
 
   // Verify safe PWA cache versioning without deleting IndexedDB
   const viteConfig = fs.readFileSync(path.resolve('vite.config.ts'), 'utf8');
-  assert.ok(viteConfig.includes("cacheId: 'plano-teologico-v4-5-sync'"), 'vite.config.ts must version Workbox cacheId to 4.5');
+  assert.ok(
+    viteConfig.includes("cacheId: 'plano-teologico-v4-5-1-auth-hotfix'"),
+    'vite.config.ts must version Workbox cacheId to 4.5.1-auth-hotfix',
+  );
   assert.ok(viteConfig.includes('cleanupOutdatedCaches: true'), 'vite.config.ts must clean up outdated static caches');
   assert.ok(viteConfig.includes('navigateFallbackDenylist'), 'vite.config.ts must exclude auth/api routes from SW fallback');
 });
@@ -559,4 +562,96 @@ test('Plano 4.5: verifies single-strategy OAuth PKCE, Dexie composite [scope+id]
   assert.ok(androidGateway.includes('executePaginatedGetJson'), 'Android pull must paginate remote rows');
   assert.ok(androidMigrations.includes('val MIGRATION_4_5'), 'Android PlanoMigrations must define non-destructive MIGRATION_4_5');
 });
+
+test('Hotfix 4.5.1: resolveCloudConfig enforces RUNTIME > ENV > FALLBACK priority, blocks secret keys, and never blocks Web OAuth on missing Google Client ID', async () => {
+  const {
+    APP_VERSION,
+    BUILD_ID,
+    PUBLIC_CLOUD_CONFIG,
+    detectRuntimeEnvironmentLabel,
+    getSanitizedCurrentAppUrl,
+    resolveCloudConfig,
+  } = await import('../config/cloudConfig');
+
+  assert.equal(APP_VERSION, '4.5.1');
+  assert.equal(BUILD_ID, '4.5.1-auth-hotfix');
+
+  // 1. Clean build with empty ENV (like AI Studio/Cloud Run without .env) -> resolves via FALLBACK
+  const fallbackRes = resolveCloudConfig({ runtime: {}, env: {} });
+  assert.equal(fallbackRes.configured, true);
+  assert.equal(fallbackRes.source, 'FALLBACK');
+  assert.equal(fallbackRes.url, PUBLIC_CLOUD_CONFIG.supabaseUrl);
+  assert.equal(fallbackRes.keyFormat, 'publishable');
+  assert.equal(fallbackRes.hasUrl, true);
+  assert.equal(fallbackRes.hasPublishableKey, true);
+
+  // 2. Placeholder ENV values cleanly fall back to official public project config
+  const placeholderEnvRes = resolveCloudConfig({
+    runtime: {},
+    env: {
+      supabaseUrl: 'https://seu-projeto.supabase.co',
+      supabaseAnonKey: 'sb_publishable_sua_chave_publica',
+      googleWebClientId: 'COLE_SEU_CLIENT_ID_AQUI',
+    },
+  });
+  assert.equal(placeholderEnvRes.configured, true);
+  assert.equal(placeholderEnvRes.source, 'FALLBACK');
+  assert.equal(placeholderEnvRes.url, 'https://dvyuduiruutymafxnpxx.supabase.co');
+
+  // 3. Valid ENV overrides FALLBACK even when Google Web Client ID is omitted
+  const envRes = resolveCloudConfig({
+    runtime: {},
+    env: {
+      supabaseUrl: 'https://custom-valid.supabase.co',
+      supabaseAnonKey: 'sb_publishable_ValidCustomKey1234567890abcdef',
+      googleWebClientId: '',
+    },
+  });
+  assert.equal(envRes.configured, true);
+  assert.equal(envRes.source, 'ENV');
+  assert.equal(envRes.url, 'https://custom-valid.supabase.co');
+
+  // 4. Valid RUNTIME overrides ENV and FALLBACK
+  const runtimeRes = resolveCloudConfig({
+    runtime: {
+      supabaseUrl: 'https://runtime-override.supabase.co',
+      supabasePublishableKey: 'sb_publishable_RuntimeOverrideKey1234567890',
+    },
+    env: {
+      supabaseUrl: 'https://custom-valid.supabase.co',
+      supabaseAnonKey: 'sb_publishable_ValidCustomKey1234567890abcdef',
+    },
+  });
+  assert.equal(runtimeRes.configured, true);
+  assert.equal(runtimeRes.source, 'RUNTIME');
+  assert.equal(runtimeRes.url, 'https://runtime-override.supabase.co');
+
+  // 5. Forbidden secret key in ENV MUST fail explicitly (NEVER silently fall back!)
+  const secretEnvRes = resolveCloudConfig({
+    runtime: {},
+    env: {
+      supabaseUrl: 'https://dvyuduiruutymafxnpxx.supabase.co',
+      supabaseAnonKey: 'sb_secret_forbidden_key_1234567890',
+    },
+  });
+  assert.equal(secretEnvRes.configured, false);
+  assert.equal(secretEnvRes.source, 'ENV');
+  assert.ok(secretEnvRes.rejectionReason?.includes('sb_secret_'));
+
+  // 6. Environment classification and URL sanitization (never leaks ?code= or tokens)
+  assert.equal(detectRuntimeEnvironmentLabel('http://localhost:3000/'), 'Local');
+  assert.equal(
+    detectRuntimeEnvironmentLabel('https://ais-dev-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/'),
+    'Development (AI Studio)',
+  );
+  assert.equal(
+    detectRuntimeEnvironmentLabel('https://ais-pre-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/'),
+    'Preview (AI Studio)',
+  );
+  assert.equal(
+    getSanitizedCurrentAppUrl('https://ais-dev-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/?code=secret123#access_token=tok'),
+    'https://ais-dev-33ch4hhkytahvwm6cs5oph-472674710792.us-east1.run.app/',
+  );
+});
+
 

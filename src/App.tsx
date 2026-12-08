@@ -1062,7 +1062,8 @@ export default function App() {
   const handleSignInGoogle = useCallback(async (switchAccount = false) => {
     setAuthLoading(true);
     setOauthErrorNotice('');
-    setSyncMessage('');
+    setSyncMessage('Conectando à sua conta Google...');
+    setToast('Conectando à sua conta Google...');
     try {
       await signInWithGoogle({ switchAccount });
     } catch (e) {
@@ -1070,6 +1071,7 @@ export default function App() {
       setOauthErrorNotice(message);
       setSyncStatusOverride('error');
       setSyncMessage(message);
+      setToast(message);
     } finally {
       setAuthLoading(false);
     }
@@ -3126,7 +3128,7 @@ export default function App() {
               prefs={prefs}
               authUser={authUser}
               authLoading={authLoading}
-              authError={syncVisualState === 'error' ? syncMessage : ''}
+              authError={oauthErrorNotice || (syncVisualState === 'error' ? syncMessage : '')}
               onSignInGoogle={() => void handleSignInGoogle(false)}
               onSwitchGoogleAccount={() => void handleSignInGoogle(true)}
               onSignOutGoogle={() => void handleSignOutGoogle()}
@@ -3153,6 +3155,7 @@ export default function App() {
           {page === 'settings' && (
             <SyncSettingsPage
               authUser={authUser}
+              authError={oauthErrorNotice || (syncVisualState === 'error' ? syncMessage : '')}
               syncState={syncVisualState}
               syncMessage={syncMessage}
               pendingOutboxCount={pendingOutboxCount}
@@ -3255,6 +3258,7 @@ export default function App() {
         isOnline={isOnline}
         pendingCount={pendingOutboxCount}
         lastSyncedAt={prefs.lastSyncedAt}
+        authError={oauthErrorNotice}
         syncError={syncVisualState === 'error' ? syncMessage : ''}
         syncMessage={syncMessage}
         lastSyncReport={lastSyncReport}

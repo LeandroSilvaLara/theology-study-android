@@ -775,6 +775,7 @@ export function BackupPage({
 
 export function SyncSettingsPage({
   authUser,
+  authError,
   syncState,
   syncMessage,
   pendingOutboxCount,
@@ -794,6 +795,7 @@ export function SyncSettingsPage({
   onSavePrefs,
 }: {
   authUser: AuthenticatedGoogleUser | null;
+  authError?: string;
   syncState: CloudSyncVisualState;
   syncMessage: string;
   pendingOutboxCount: number;
@@ -863,7 +865,7 @@ export function SyncSettingsPage({
         displayName={prefs.displayName}
         cloudConfigured={cloudConfigured}
         authLoading={busy}
-        authError={syncState === 'error' ? syncMessage : ''}
+        authError={authError || (syncState === 'error' ? syncMessage : '')}
         onSignInGoogle={onSignInGoogle}
         onSwitchAccount={onSwitchGoogleAccount}
         onSignOut={onSignOutGoogle}

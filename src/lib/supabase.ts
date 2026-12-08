@@ -38,24 +38,28 @@ import {
   type UserWebPreferences,
 } from './db';
 import { computeBackoffMs, createOfficial2027Plan, resolveSyncConflict } from './planEngine';
-import { validateSupabasePublicConfig } from './supabaseConfig';
+import {
+  APP_VERSION,
+  BUILD_ID,
+  detectRuntimeEnvironmentLabel,
+  getSanitizedCurrentAppUrl,
+  resolveCloudConfig,
+  type CloudConfigResolution,
+  type CloudConfigSource,
+} from '../config/cloudConfig';
 
-const rawSupabaseUrl =
-  typeof import.meta !== 'undefined' && import.meta.env
-    ? (import.meta.env.VITE_SUPABASE_URL as string | undefined)
-    : undefined;
-const rawSupabaseAnonKey =
-  typeof import.meta !== 'undefined' && import.meta.env
-    ? (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)
-    : undefined;
+export { APP_VERSION, BUILD_ID, detectRuntimeEnvironmentLabel, getSanitizedCurrentAppUrl };
+export type { CloudConfigResolution, CloudConfigSource };
 
-export const supabaseConfigValidation = validateSupabasePublicConfig(rawSupabaseUrl, rawSupabaseAnonKey);
-export const cloudConfigured = supabaseConfigValidation.configured;
-export const supabaseConfigError = supabaseConfigValidation.rejectionReason;
-export const supabasePublicKeyFormat = supabaseConfigValidation.keyFormat;
+export const cloudConfigResolution: CloudConfigResolution = resolveCloudConfig();
+export const supabaseConfigValidation = cloudConfigResolution;
+export const cloudConfigured = cloudConfigResolution.configured;
+export const cloudConfigSource: CloudConfigSource = cloudConfigResolution.source;
+export const supabaseConfigError = cloudConfigResolution.rejectionReason;
+export const supabasePublicKeyFormat = cloudConfigResolution.keyFormat;
 
 export const supabase: SupabaseClient | null = cloudConfigured
-  ? createClient(supabaseConfigValidation.url, supabaseConfigValidation.key, {
+  ? createClient(cloudConfigResolution.url, cloudConfigResolution.key, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -65,6 +69,160 @@ export const supabase: SupabaseClient | null = cloudConfigured
       },
     })
   : null;
+
+export interface SupabaseConnectionTestResult {
+  ok: boolean;
+  httpStatus: number | null;
+  statusText: string;
+  googleProviderEnabled: boolean | null;
+  emailProviderEnabled: boolean | null;
+  latencyMs: number;
+  checkedAt: string;
+  errorMessage: string | null;
+}
+
+export interface AuthRuntimeDiagnostics {
+  lastGoogleButtonAction: string;
+  lastGoogleButtonActionAt: string | null;
+  lastOAuthError: string | null;
+  lastConnectionTest: SupabaseConnectionTestResult | null;
+}
+
+const authDiagnosticsState: AuthRuntimeDiagnostics = {
+  lastGoogleButtonAction: 'Nenhuma ação executada nesta sessão',
+  lastGoogleButtonActionAt: null,
+  lastOAuthError: supabaseConfigError,
+  lastConnectionTest: null,
+};
+
+const authDiagnosticsListeners = new Set<() => void>();
+
+function notifyAuthDiagnostics(): void {
+  for (const listener of authDiagnosticsListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeAuthDiagnostics(listener: () => void): () => void {
+  authDiagnosticsListeners.add(listener);
+  return () => {
+    authDiagnosticsListeners.delete(listener);
+  };
+}
+
+export function getAuthRuntimeDiagnostics(): AuthRuntimeDiagnostics {
+  return { ...authDiagnosticsState };
+}
+
+export function recordGoogleAuthAction(action: string, errorMessage?: string | null): void {
+  authDiagnosticsState.lastGoogleButtonAction = action;
+  authDiagnosticsState.lastGoogleButtonActionAt = new Date().toISOString();
+  if (errorMessage !== undefined) {
+    authDiagnosticsState.lastOAuthError = errorMessage;
+  }
+  notifyAuthDiagnostics();
+}
+
+/**
+ * Executa teste HTTP real contra `/auth/v1/settings` do projeto Supabase configurado,
+ * verificando conectividade e se o provedor Google (`external.google`) está ativo.
+ * Jamais expõe chaves, tokens ou segredos no retorno ou em logs.
+ */
+export async function testSupabaseConnection(): Promise<SupabaseConnectionTestResult> {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const checkedAt = new Date().toISOString();
+
+  if (!cloudConfigured || !cloudConfigResolution.url || !cloudConfigResolution.key) {
+    const result: SupabaseConnectionTestResult = {
+      ok: false,
+      httpStatus: null,
+      statusText: 'Não configurado',
+      googleProviderEnabled: null,
+      emailProviderEnabled: null,
+      latencyMs: 0,
+      checkedAt,
+      errorMessage:
+        supabaseConfigError || 'Configuração pública do Supabase indisponível neste ambiente.',
+    };
+    authDiagnosticsState.lastConnectionTest = result;
+    notifyAuthDiagnostics();
+    return result;
+  }
+
+  try {
+    const response = await fetch(`${cloudConfigResolution.url}/auth/v1/settings`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        apikey: cloudConfigResolution.key,
+        Accept: 'application/json',
+      },
+    });
+
+    const elapsed = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+    );
+
+    let googleProviderEnabled: boolean | null = null;
+    let emailProviderEnabled: boolean | null = null;
+    let errorMessage: string | null = null;
+
+    if (response.ok) {
+      const payload = (await response.json()) as {
+        external?: { google?: boolean; email?: boolean };
+      };
+      googleProviderEnabled =
+        typeof payload?.external?.google === 'boolean' ? payload.external.google : null;
+      emailProviderEnabled =
+        typeof payload?.external?.email === 'boolean' ? payload.external.email : null;
+      if (googleProviderEnabled === false) {
+        errorMessage = 'Provedor Google está desativado nas configurações de Auth do Supabase.';
+      }
+    } else {
+      errorMessage = `Servidor respondeu HTTP ${response.status}${response.statusText ? ` (${response.statusText})` : ''}.`;
+    }
+
+    const result: SupabaseConnectionTestResult = {
+      ok: response.ok && googleProviderEnabled !== false,
+      httpStatus: response.status,
+      statusText: response.statusText || (response.ok ? 'OK' : 'Erro HTTP'),
+      googleProviderEnabled,
+      emailProviderEnabled,
+      latencyMs: elapsed,
+      checkedAt,
+      errorMessage,
+    };
+    authDiagnosticsState.lastConnectionTest = result;
+    notifyAuthDiagnostics();
+    return result;
+  } catch (err) {
+    const elapsed = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
+    );
+    const result: SupabaseConnectionTestResult = {
+      ok: false,
+      httpStatus: null,
+      statusText: 'Falha de rede',
+      googleProviderEnabled: null,
+      emailProviderEnabled: null,
+      latencyMs: elapsed,
+      checkedAt,
+      errorMessage:
+        err instanceof Error
+          ? `Falha de conexão com Supabase: ${err.message}`
+          : 'Falha de rede ao consultar /auth/v1/settings.',
+    };
+    authDiagnosticsState.lastConnectionTest = result;
+    notifyAuthDiagnostics();
+    return result;
+  }
+}
 
 export interface AuthenticatedGoogleUser {
   id: string;
@@ -395,6 +553,12 @@ export function initializeAuthSessionOnce(): Promise<AuthInitResult> {
           stripOAuthCallbackParams();
         }
 
+        if (callbackError) {
+          recordGoogleAuthAction('Erro no retorno do callback OAuth', callbackError);
+        } else if (mappedUser && hadCallbackCode) {
+          recordGoogleAuthAction('Sessão Google autenticada via callback PKCE', null);
+        }
+
         return {
           user: mappedUser,
           callbackError,
@@ -402,9 +566,11 @@ export function initializeAuthSessionOnce(): Promise<AuthInitResult> {
         };
       } catch (err) {
         if (hadCallbackCode) stripOAuthCallbackParams();
+        const translated = translateOAuthCallbackError(err instanceof Error ? err.message : undefined);
+        recordGoogleAuthAction('Falha ao inicializar sessão OAuth', translated);
         return {
           user: null,
-          callbackError: translateOAuthCallbackError(err instanceof Error ? err.message : undefined),
+          callbackError: translated,
           hadCallbackCode,
         };
       }
@@ -488,31 +654,44 @@ export function consumeOAuthRedirectError(): string | null {
  * Solicita exclusivamente escopos básicos de identidade (openid email profile) — jamais Gmail ou Drive.
  */
 export async function signInWithGoogle(options?: { switchAccount?: boolean }): Promise<void> {
+  const actionLabel = options?.switchAccount ? 'Trocar conta Google' : 'Entrar com Google';
+  recordGoogleAuthAction(`${actionLabel}: validando cliente Supabase…`, null);
+
   if (!supabase) {
-    throw new Error(
+    const msg =
       supabaseConfigError ||
-        'A sincronização em nuvem ainda não está ativada nesta compilação. Você pode continuar usando todos os recursos no modo local offline.',
-    );
+      'A sincronização em nuvem ainda não está ativada nesta compilação. Você pode continuar usando todos os recursos no modo local offline.';
+    recordGoogleAuthAction(`${actionLabel}: bloqueado (Supabase não inicializado)`, msg);
+    throw new Error(msg);
   }
   if (isEmbeddedInIframe()) {
-    throw new Error(
-      'O Google bloqueia autenticação dentro de painéis incorporados (X-Frame-Options: DENY). Use o botão "Abrir em nova aba para entrar com Google" para autenticar preservando o código PKCE.',
-    );
+    const msg =
+      'O Google bloqueia autenticação dentro de painéis incorporados (X-Frame-Options: DENY). Use o botão "Abrir em nova aba para entrar com Google" para autenticar preservando o código PKCE.';
+    recordGoogleAuthAction(`${actionLabel}: bloqueado em iframe (use aba externa)`, msg);
+    throw new Error(msg);
   }
   const redirectTo =
     typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : undefined;
-  const { error } = await supabase.auth.signInWithOAuth({
+
+  recordGoogleAuthAction(`${actionLabel}: iniciando OAuth PKCE S256 no Supabase…`, null);
+
+  const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: {
       redirectTo,
       scopes: 'openid email profile',
       queryParams: {
-        prompt: options?.switchAccount ? 'select_account' : 'select_account',
+        prompt: 'select_account',
       },
     },
   });
   if (error) {
-    throw new Error(error.message || 'Falha ao iniciar autenticação com Google.');
+    const msg = error.message || 'Falha ao iniciar autenticação com Google.';
+    recordGoogleAuthAction(`${actionLabel}: erro retornado pelo Supabase`, msg);
+    throw new Error(msg);
+  }
+  if (data?.url) {
+    recordGoogleAuthAction(`${actionLabel}: redirecionando para Google OAuth (PKCE S256)…`, null);
   }
 }
 
